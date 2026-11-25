@@ -236,6 +236,16 @@ pub(crate) fn raise(list: &HostList, light: This) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_resolving_program_is_picked() {
+        let mut container = b" DXBC..".to_vec();
+        assert!(!super::resolves(&container));
+        container.extend_from_slice(super::PROGRAM);
+        container.extend_from_slice(b"_Variant ");
+        assert!(super::resolves(&container));
+        assert!(!super::resolves(&super::PROGRAM[..super::PROGRAM.len() - 1]));
+    }
+
     /// The pass compiles with the system's compiler and the host takes it.
     #[test]
     fn ambient_pass_builds() {
