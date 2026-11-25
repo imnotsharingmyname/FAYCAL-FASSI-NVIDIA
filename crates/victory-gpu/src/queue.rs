@@ -876,7 +876,8 @@ fn release_held_now(all: bool) {
                     Held::Present(texture, state, frame) => {
                         let show = || {
                             if let Some(host) = crate::host::host() {
-                                let _ = host.present(&texture, state, frame);
+                                // (The held present has no Series S overlay: ASYNC_PRESENT, off by default.)
+                                let _ = host.present(&texture, state, frame, None);
                             }
                         };
                         if all {
