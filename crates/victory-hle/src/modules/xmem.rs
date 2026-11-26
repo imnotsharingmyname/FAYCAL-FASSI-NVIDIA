@@ -1359,12 +1359,12 @@ fn arrange(base: usize, pages: &[usize]) {
     if section.size < bytes
         || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
     {
-        static SAID: AtomicU64 = AtomicU64::new(0);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
             tracing::warn!(
                 at = format_args!("{base:#x}"),
                 pages = pages.len(),
-                section_pages = section.pages,
+                section_pages = section.size / PAGE,
                 reservation = bytes / PAGE,
                 "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
             );
