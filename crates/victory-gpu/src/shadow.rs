@@ -364,18 +364,32 @@ fn window_mapped_reserve() -> Option<u64> {
     })
 }
 
-fn window_mapped_fits(budget: u64, used: u64, size: u64, reserve: Option<u64>) -> bool {
+fn parse_bar_percent(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&p| (50..=95).contains(&p))
+        .unwrap_or(80)
+}
+
+/// Maximum fraction of the card's VRAM budget allowed for BAR windows when
+/// `VICTORY_WINDOWS_BAR_RESERVE_MB` is unset (`VICTORY_WINDOWS_BAR_PERCENT`,
+/// default 80, clamped to 50..=95).
+fn window_mapped_percent() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| parse_bar_percent(std::env::var("VICTORY_WINDOWS_BAR_PERCENT").ok().as_deref()))
+}
+
+fn window_mapped_fits(budget: u64, used: u64, size: u64, reserve: Option<u64>, percent: u64) -> bool {
     let limit = match reserve {
         Some(r) => budget.saturating_sub(r),
-        None => budget / 10 * 8,
+        None => budget.saturating_mul(percent) / 100,
     };
     used.saturating_add(size) <= limit
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
-/// [alive count, refused by VRAM headroom, refused by MB cap].
-static WINDOW_MAPPED_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// [alive count, refused by VRAM headroom, refused by MB cap, evicted under VRAM pressure].
+static WINDOW_MAPPED_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
@@ -386,7 +400,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && !window_mapped_fits(budget, used, size, window_mapped_reserve())
+        && !window_mapped_fits(budget, used, size, window_mapped_reserve(), window_mapped_percent())
     {
         WINDOW_MAPPED_STATS[1].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -1784,12 +1798,13 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn back_line(frames: f64) {
     if window_mapped_most() > 0 {
         tracing::info!(
-            "windows in card BAR memory (VICTORY_WINDOWS_BAR_MB={}): {} alive {:.0} MB, {} refused by VRAM headroom, {} refused by cap",
+            "windows in card BAR memory (VICTORY_WINDOWS_BAR_MB={}): {} alive {:.0} MB, {} refused by VRAM headroom, {} refused by cap, {} evicted under VRAM pressure",
             window_mapped_most() >> 20,
             WINDOW_MAPPED_STATS[0].load(Ordering::Relaxed),
             WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
             WINDOW_MAPPED_STATS[1].load(Ordering::Relaxed),
             WINDOW_MAPPED_STATS[2].load(Ordering::Relaxed),
+            WINDOW_MAPPED_STATS[3].load(Ordering::Relaxed),
         );
     }
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -2646,10 +2661,24 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // Under VRAM pressure, reclaim idle BAR-mapped windows faster so
+        // textures keep their headroom in heavier scenes.
+        let vram_tight = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) > 0
+            && host()
+                .and_then(|h| h.video_memory())
+                .is_some_and(|[budget, used, ..]| {
+                    !window_mapped_fits(budget, used, 0, window_mapped_reserve(), window_mapped_percent())
+                });
+        let tight_ms = (idle_ms / 4).max(250);
         let groups = group_by_ptr(&map);
         let idle = |s: &Arc<Shadow>, in_map: usize| {
+            let (ms, frames) = if vram_tight && s.mapped {
+                (tight_ms, 2)
+            } else {
+                (idle_ms, IDLE_FRAMES)
+            };
             Arc::strong_count(s) == in_map
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, frames)
                 && crate::host::references(&s.buffer) == 1
         };
         let candidates: Vec<Vec<(u64, u64)>> = groups
@@ -2666,6 +2695,9 @@ pub(crate) fn let_go_idle() {
                     }
                 }
                 if let Some(s) = removed {
+                    if vram_tight && s.mapped {
+                        WINDOW_MAPPED_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    }
                     gone.push(s);
                 }
             }
@@ -4964,16 +4996,26 @@ mod window_tests {
         assert_eq!(super::parse_bar_mb(Some("0")), 0);
         assert_eq!(super::parse_bar_mb(Some("1536")), 1536 << 20);
         assert_eq!(super::parse_bar_mb(Some(" 1024 ")), 1024 << 20);
+        assert_eq!(super::parse_bar_percent(None), 80);
+        assert_eq!(super::parse_bar_percent(Some("88")), 88);
+        assert_eq!(super::parse_bar_percent(Some("99")), 80);
+        assert_eq!(super::parse_bar_percent(Some("10")), 80);
 
         let budget = 7250u64 << 20;
         let win = 4u64 << 20;
-        // Default 20% reserve leaves 1450 MiB (limit 5800 MiB).
-        assert!(super::window_mapped_fits(budget, 5796 << 20, win, None));
-        assert!(!super::window_mapped_fits(budget, 5797 << 20, win, None));
-        // Explicit 768 MiB reserve (limit 6482 MiB) fits 1280 MiB of windows on top of 5200 MiB textures.
-        let reserve = Some(768u64 << 20);
-        assert!(super::window_mapped_fits(budget, 6478 << 20, win, reserve));
-        assert!(!super::window_mapped_fits(budget, 6479 << 20, win, reserve));
+        // Default 80% leaves 1450 MiB (limit 5800 MiB).
+        assert!(super::window_mapped_fits(budget, 5796 << 20, win, None, 80));
+        assert!(!super::window_mapped_fits(budget, 5797 << 20, win, None, 80));
+        // 88% raises the ceiling to 6380 MiB (~870 MiB headroom for textures).
+        assert!(super::window_mapped_fits(budget, 6376 << 20, win, None, 88));
+        assert!(!super::window_mapped_fits(budget, 6377 << 20, win, None, 88));
+        // Explicit 1024 MiB reserve (limit 6226 MiB) overrides percentage.
+        let reserve = Some(1024u64 << 20);
+        assert!(super::window_mapped_fits(budget, 6222 << 20, win, reserve, 88));
+        assert!(!super::window_mapped_fits(budget, 6223 << 20, win, reserve, 88));
+        // Zero-size probe triggers VRAM pressure eviction once used exceeds limit.
+        assert!(super::window_mapped_fits(budget, 6226 << 20, 0, reserve, 88));
+        assert!(!super::window_mapped_fits(budget, 6227 << 20, 0, reserve, 88));
     }
 
     /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
