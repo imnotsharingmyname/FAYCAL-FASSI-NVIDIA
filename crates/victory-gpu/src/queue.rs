@@ -60,8 +60,14 @@ enum Held {
     Running,
     /// With [`present_behind`]: the title's present of a frame, due after
     /// what the queue holds before it: the host texture shown, the state
-    /// the title's lists leave it in, and the frame's number.
-    Present(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u64),
+    /// the title's lists leave it in, the frame's number, and any second
+    /// overlay plane (e.g. Series S UI plane) with its state.
+    Present(
+        windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        u32,
+        u64,
+        Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    ),
 }
 
 /// Presents that are in a queue's line and have not run ([`Held::Present`]).
@@ -99,15 +105,20 @@ static PRESENTS_HELD: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_ASYNC_PRESENT=alt`: twenty seconds with, twenty without, in
 /// turn, each change said in the log, for measuring it in one scene.
 #[cfg(windows)]
+fn parse_async_present_mode(val: Option<&str>) -> u8 {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "yes" | "on") => 1,
+        Some("alt") => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
 fn present_behind() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let asked = match std::env::var("VICTORY_ASYNC_PRESENT").as_deref() {
-            Ok("1") => 1,
-            Ok("alt") => 2,
-            _ => 0,
-        };
+        let asked = parse_async_present_mode(std::env::var("VICTORY_ASYNC_PRESENT").ok().as_deref());
         let mode = if asked != 0 && behind() && crate::host::late_free_present() { asked } else { 0 };
         if mode != 0 {
             tracing::info!("presents go behind the queue's line and return at once (VICTORY_ASYNC_PRESENT=1; alt: in turn)");
@@ -162,10 +173,18 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     const COPY_SOURCE: u32 = 0x800;
     let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
     crate::resource::host_transition(resource, state);
+    const READABLE: u32 = 0x80;
+    // SAFETY: the title passes `planes` plane descriptions.
+    let over = unsafe { second_plane(planes, plane_parameters, resource) }.and_then(|r| {
+        let t = crate::resource::host_resource(r)?;
+        let was = crate::resource::host_transition(r, READABLE).map_or(READABLE, |(_, before)| before);
+        crate::resource::host_transition(r, was);
+        Some((t.clone(), was))
+    });
     let texture = texture.clone();
     let sent = hold(this, || {
         PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
-        Held::Present(texture, state, frame)
+        Held::Present(texture, state, frame, over)
     });
     if sent {
         PRESENTS_BEHIND.fetch_add(1, Ordering::Relaxed);
@@ -873,11 +892,15 @@ fn release_held_now(all: bool) {
                             }
                         }
                     }
-                    Held::Present(texture, state, frame) => {
+                    Held::Present(texture, state, frame, over) => {
                         let show = || {
                             if let Some(host) = crate::host::host() {
-                                // (The held present has no Series S overlay: ASYNC_PRESENT, off by default.)
-                                let _ = host.present(&texture, state, frame, None);
+                                let _ = host.present(
+                                    &texture,
+                                    state,
+                                    frame,
+                                    over.as_ref().map(|(t, was)| (t, *was)),
+                                );
                             }
                         };
                         if all {
@@ -1736,5 +1759,40 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn async_present_mode_parsing_and_second_plane() {
+        assert_eq!(parse_async_present_mode(None), 0);
+        assert_eq!(parse_async_present_mode(Some("")), 0);
+        assert_eq!(parse_async_present_mode(Some("0")), 0);
+        assert_eq!(parse_async_present_mode(Some("1")), 1);
+        assert_eq!(parse_async_present_mode(Some("true")), 1);
+        assert_eq!(parse_async_present_mode(Some("alt")), 2);
+
+        let r0: This = 0x1000usize as This;
+        let r1: This = 0x2000usize as This;
+        let mut raw = [0u8; PLANE_STRIDE * 2];
+        // SAFETY: properly aligned Plane headers at offsets 0 and PLANE_STRIDE.
+        unsafe {
+            raw.as_mut_ptr().cast::<Plane>().write(Plane {
+                token: 1,
+                count: 1,
+                resources: &r0,
+            });
+            raw.as_mut_ptr()
+                .add(PLANE_STRIDE)
+                .cast::<Plane>()
+                .write(Plane {
+                    token: 1,
+                    count: 1,
+                    resources: &r1,
+                });
+            let params = raw.as_ptr().cast::<Plane>();
+            assert_eq!(second_plane(1, params, r0), None);
+            assert_eq!(second_plane(2, params, r0), Some(r1));
+            assert_eq!(second_plane(2, params, r1), None);
+        }
     }
 }
