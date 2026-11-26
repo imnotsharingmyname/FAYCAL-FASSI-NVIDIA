@@ -289,6 +289,14 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     out
 }
 
+fn should_warn_missed(total: u64, tabled: bool) -> bool {
+    if tabled {
+        total < 16 || total.is_power_of_two()
+    } else {
+        total < 8
+    }
+}
+
 /// Accounts for a changed slot discovered by the fallback scan.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     if !view {
@@ -304,8 +312,8 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
-    let n = CHECKED[1].fetch_add(1, Relaxed);
-    MISSED_ALL.fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(1, Relaxed);
+    let total = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a
         .writers
         .get(((handle - a.start) >> 16) as usize)
@@ -322,7 +330,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
     }
-    if n < 10 || n.is_power_of_two() {
+    if should_warn_missed(total, tabled) {
         tracing::warn!(
             slot = index,
             writer,
@@ -495,5 +503,16 @@ mod tests {
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn fallback_warn_rate_limits_untabled_spam() {
+        assert!(should_warn_missed(0, false));
+        assert!(should_warn_missed(7, false));
+        assert!(!should_warn_missed(8, false));
+        assert!(!should_warn_missed(64, false));
+        assert!(should_warn_missed(15, true));
+        assert!(should_warn_missed(64, true));
+        assert!(!should_warn_missed(65, true));
     }
 }

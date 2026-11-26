@@ -106,7 +106,17 @@ static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// where a fault and its handler cost tens (run 230: 1,000 to 1,300 faults
 /// a frame, nearly all of them such askings, took back most of what the
 /// copies in place had won).
+/// Default minimum byte length copied in place (`VICTORY_COPY_PLAIN_MIN` overrides).
 const LEAST: usize = 256;
+
+fn parse_min_bytes(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(LEAST)
+}
+
+fn min_bytes() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| parse_min_bytes(std::env::var("VICTORY_COPY_PLAIN_MIN").ok().as_deref()))
+}
 
 /// The 64 KiB blocks of title memory a copy in place faulted in lately:
 /// their copies go straight to the kernel's, which reads round the hole.
@@ -261,7 +271,7 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
     if !on() {
         return false;
     }
-    if len < LEAST {
+    if len < min_bytes() {
         COUNT[4].fetch_add(1, Relaxed);
         return false;
     }
@@ -290,9 +300,10 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "copies of title memory made in place per frame (VICTORY_COPY_PLAIN=1): {copies:.0}, {:.1} MB; {gone:.1} met a page \
          that was not there and went through the kernel's copy; left to the kernel's copy untried: {lately:.0} whose source \
-         faulted in the last two seconds, {small:.0} of under {LEAST} bytes; writes back in place: {writes:.0}, {:.1} MB, \
+         faulted in the last two seconds, {small:.0} of under {} bytes; writes back in place: {writes:.0}, {:.1} MB, \
          {wgone:.1} fell back",
         bytes / 1e6,
+        min_bytes(),
         wbytes / 1e6
     );
 }
@@ -413,5 +424,15 @@ mod tests {
         assert!(guarded_write(base, src.as_ptr(), PAGE));
         // SAFETY: the test's reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn copy_plain_min_threshold_parses_or_defaults() {
+        assert_eq!(parse_min_bytes(None), 256);
+        assert_eq!(parse_min_bytes(Some("")), 256);
+        assert_eq!(parse_min_bytes(Some("bad")), 256);
+        assert_eq!(parse_min_bytes(Some("64")), 64);
+        assert_eq!(parse_min_bytes(Some(" 32 ")), 32);
+        assert_eq!(parse_min_bytes(Some("0")), 0);
     }
 }
