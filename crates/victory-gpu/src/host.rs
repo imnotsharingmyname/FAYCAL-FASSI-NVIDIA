@@ -7837,6 +7837,7 @@ impl Meter {
         card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::plaincopy::line(frames);
+        crate::watch::reservation_line(frames);
         if let Some(host) = host() {
             host.drain_messages();
         }
