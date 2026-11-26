@@ -737,7 +737,106 @@ impl Flights {
 /// later flight at this moment, and a store there, even of the value just
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
+/// Whether [`Shadow::merge_under_writes`] uses AVX2 word-run comparison,
+/// parallel wide page processing and a larger run budget (`VICTORY_UNDER_WIDE=1`,
+/// off by default).
+pub(crate) fn under_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNDER_WIDE").is_some_and(|v| v == "1"))
+}
+
+/// Whether copy-back landing uses AVX2 merging and a dedicated 4-thread worker
+/// pool (`VICTORY_LAND=1`, off by default).
+pub(crate) fn land_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND").is_some_and(|v| v == "1"))
+}
+
+/// Dedicated 4-thread worker pool for parallel copy-back landing
+/// (`VICTORY_LAND=1`), kept separate from `victory-wide` so `victory-relay`
+/// never contends with `victory-submit`.
+fn land_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, atomic::AtomicUsize};
+    if jobs.len() <= 1 {
+        for job in jobs {
+            job();
+        }
+        return;
+    }
+    struct Pool {
+        queue: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+        wake: Condvar,
+    }
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let p = Pool {
+            queue: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+        };
+        let n = std::thread::available_parallelism()
+            .map_or(4, |c| (c.get() / 3).clamp(2, 4));
+        for i in 0..n {
+            let _ = std::thread::Builder::new()
+                .name(format!("victory-land-{i}"))
+                .spawn(move || {
+                    let pool = POOL.wait();
+                    loop {
+                        let job = {
+                            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop()
+                        };
+                        if let Some(job) = job {
+                            job();
+                        }
+                    }
+                });
+        }
+        p
+    });
+    let left = Arc::new(AtomicUsize::new(jobs.len()));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut wrapped: Vec<Box<dyn FnOnce() + Send>> = jobs
+        .into_iter()
+        .map(|job| {
+            let left = Arc::clone(&left);
+            let done = Arc::clone(&done);
+            Box::new(move || {
+                job();
+                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    done.1.notify_one();
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    let mine = wrapped.pop();
+    {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(wrapped);
+    }
+    pool.wake.notify_all();
+    if let Some(job) = mine {
+        job();
+    }
+    let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if land_on() && now.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected and slices checked inside helper.
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -747,6 +846,38 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+/// AVX2-accelerated [`merge_piece`]: processes 32 bytes per iteration with
+/// bit-identical semantics to [`merge_piece_scalar`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let len = now.len().min(held.len()).min(title.len());
+    let mut i = 0usize;
+    let mut any_diff = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi8(-1i8);
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, valid for all three slices.
+        unsafe {
+            let n = _mm256_loadu_si256(now.as_ptr().add(i).cast());
+            let h = _mm256_loadu_si256(held.as_ptr().add(i).cast());
+            let t = _mm256_loadu_si256(title.as_ptr().add(i).cast());
+            let eq = _mm256_cmpeq_epi8(n, h);
+            let wrote = _mm256_xor_si256(eq, ones);
+            let merged = _mm256_blendv_epi8(t, n, wrote);
+            any_diff = _mm256_or_si256(any_diff, _mm256_xor_si256(merged, t));
+            _mm256_storeu_si256(title.as_mut_ptr().add(i).cast(), merged);
+            _mm256_storeu_si256(held.as_mut_ptr().add(i).cast(), n);
+        }
+        i += 32;
+    }
+    let mut changed = _mm256_testz_si256(any_diff, any_diff) == 0;
+    if i < len {
+        changed |= merge_piece_scalar(&now[i..len], &mut held[i..len], &mut title[i..len]);
+    }
+    changed
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1861,6 +1992,84 @@ fn changed_chunks(now: &[u8], was: &[u8], chunk: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// AVX2 32-bit word-granularity differing runs between `now` and `was`,
+/// scanning 256 bytes (8×32B) per iteration. Falls back to [`changed_runs`]
+/// when lengths are not 4-byte aligned or AVX2 is unavailable.
+fn word_runs_fast(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if now.len() == was.len()
+        && now.len().is_multiple_of(4)
+        && now.len() >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: AVX2 verified and equal 4-byte-multiple lengths.
+        return unsafe { word_runs_avx2(now, was) };
+    }
+    changed_runs(now, was)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let n = now.len();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, m)) if *a + *m == from => *m += len,
+        _ => runs.push((from, len)),
+    };
+    let mut i = 0usize;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            let at = i + 32 * k;
+            // SAFETY: `i + 256 <= n`.
+            unsafe {
+                let a = _mm256_loadu_si256(now.as_ptr().add(at).cast());
+                let b = _mm256_loadu_si256(was.as_ptr().add(at).cast());
+                let mask =
+                    !_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b))) as u8;
+                differ |= u64::from(mask) << (8 * k);
+            }
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= !(((1u64 << count) - 1) << first);
+        }
+        i += 256;
+    }
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`.
+        let mut mask = unsafe {
+            let a = _mm256_loadu_si256(now.as_ptr().add(i).cast());
+            let b = _mm256_loadu_si256(was.as_ptr().add(i).cast());
+            !_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b))) as u8
+        };
+        while mask != 0 {
+            let first = mask.trailing_zeros();
+            let count = (mask >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 8 {
+                break;
+            }
+            mask &= !(((1u8 << count) - 1) << first);
+        }
+        i += 32;
+    }
+    while i + 4 <= n {
+        if now[i..i + 4] != was[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
@@ -1974,6 +2183,55 @@ mod merge_tests {
         let mut host: Vec<u8> = old.iter().map(|b| !b).collect();
         assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
         assert_eq!(scratch.len(), PIECE);
+    }
+
+    #[test]
+    fn avx2_merge_piece_matches_scalar_across_lengths_and_patterns() {
+        #[cfg(target_arch = "x86_64")]
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for len in [0usize, 1, 15, 31, 32, 33, 64, 255, 256, 257, 4096, 65536] {
+            let now: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) ^ (i >> 3)) as u8).collect();
+            let mut held_a: Vec<u8> = now.clone();
+            let mut title_a: Vec<u8> = now.clone();
+            for i in (0..len).step_by(7) {
+                held_a[i] ^= 0x55;
+            }
+            for i in (0..len).step_by(11) {
+                title_a[i] ^= 0xAA;
+            }
+            let mut held_b = held_a.clone();
+            let mut title_b = title_a.clone();
+            let ra = super::merge_piece_scalar(&now, &mut held_a, &mut title_a);
+            #[cfg(target_arch = "x86_64")]
+            let rb = unsafe { super::merge_piece_avx2(&now, &mut held_b, &mut title_b) };
+            #[cfg(not(target_arch = "x86_64"))]
+            let rb = super::merge_piece_scalar(&now, &mut held_b, &mut title_b);
+            assert_eq!(ra, rb, "len={len}");
+            assert_eq!(title_a, title_b, "title mismatch len={len}");
+            assert_eq!(held_a, held_b, "held mismatch len={len}");
+        }
+    }
+
+    #[test]
+    fn avx2_word_runs_covers_all_changed_bytes() {
+        for len in [32usize, 64, 256, 288, 4096, 65536] {
+            let was: Vec<u8> = (0..len).map(|i| (i * 19 + 3) as u8).collect();
+            let mut now = was.clone();
+            for at in [0, 3, 4, 31, 32, 252, 256, 260, len - 1] {
+                if at < len {
+                    now[at] ^= 0x7f;
+                }
+            }
+            let runs = super::word_runs_fast(&now, &was);
+            let mut applied = was.clone();
+            for &(r, m) in &runs {
+                assert!(m > 0 && r + m <= len);
+                applied[r..r + m].copy_from_slice(&now[r..r + m]);
+            }
+            assert_eq!(applied, now, "len={len}");
+        }
     }
 
     /// A byte the shader and the title both changed while the GPU ran keeps
@@ -3006,12 +3264,16 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        // In-place buffers (renderer port 1) are read directly from title memory.
+        if self.place.is_some() {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
+        let mut raw_busy: Vec<(usize, usize)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3019,13 +3281,26 @@ impl Shadow {
             .filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
             .collect();
-        if busy.is_empty() {
+        if raw_busy.is_empty() {
             return false;
+        }
+        // Merge overlapping pending ranges so pages are never processed twice.
+        raw_busy.sort_unstable();
+        let mut busy: Vec<(usize, usize)> = Vec::with_capacity(raw_busy.len());
+        for (a, e) in raw_busy {
+            match busy.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(e),
+                _ => busy.push((a, e)),
+            }
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             return true;
         }
         let base = start / PAGE;
+        let fast = under_wide();
+        if fast && self.card.is_some() {
+            return self.merge_under_writes_wide(start, end, base, &busy, runs_left);
+        }
         let mut title = vec![0u8; PAGE];
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
@@ -3110,6 +3385,120 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// Parallel AVX2 [`merge_under_writes`](Self::merge_under_writes) path for
+    /// card-resident buffers (`VICTORY_UNDER_WIDE=1`).
+    fn merge_under_writes_wide(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        busy: &[(usize, usize)],
+        runs_left: &mut usize,
+    ) -> bool {
+        let gap = merge_gap();
+        // Gather `(lo, hi, page, full_page, now)` across all merged busy ranges.
+        let mut work: Vec<(usize, usize, usize, bool, u64)> = Vec::new();
+        for &(a, e) in busy {
+            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                return true;
+            };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                stale_pages_in(base, &copied, a, e, &written)
+            };
+            for page in stale {
+                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if lo < hi {
+                    let full = (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e;
+                    work.push((lo, hi, page, full, now));
+                }
+            }
+        }
+        if work.is_empty() {
+            return false;
+        }
+        // Hold `self.before` once across the batch so `victory-relay` never races
+        // with our reads/writes of `self.data`.
+        let _before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let data_addr = self.data as usize;
+        type PageResult = Option<(usize, Vec<u8>, Vec<(usize, usize)>, usize, bool, u64)>;
+        let process_page = |lo: usize, hi: usize, page: usize, full: bool, now: u64| -> PageResult {
+            let n = hi - lo;
+            let mut title = vec![0u8; n];
+            if !crate::host::read_into(lo as *const u8, &mut title) {
+                return None;
+            }
+            let at = lo - start;
+            // SAFETY: inside `self.data`, disjoint per page, `_before` held by caller.
+            let held = unsafe { std::slice::from_raw_parts((data_addr + at) as *const u8, n) };
+            let raw = word_runs_fast(&title, held);
+            let runs = joined_over(raw, gap);
+            Some((at, title, runs, page, full, now))
+        };
+
+        let results: Vec<PageResult> = if work.len() >= 4 {
+            let slots: Vec<Mutex<PageResult>> = (0..work.len()).map(|_| Mutex::new(None)).collect();
+            let chunks = work.len().div_ceil(4).max(1);
+            let work_ref = &work;
+            let slots_ref = &slots;
+            let process_ref = &process_page;
+            std::thread::scope(|s| {
+                for (c, chunk) in work_ref.chunks(chunks).enumerate() {
+                    let offset = c * chunks;
+                    s.spawn(move || {
+                        for (j, &(lo, hi, page, full, now)) in chunk.iter().enumerate() {
+                            let res = process_ref(lo, hi, page, full, now);
+                            *slots_ref[offset + j].lock().unwrap_or_else(|e| e.into_inner()) = res;
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect()
+        } else {
+            work.iter()
+                .map(|&(lo, hi, page, full, now)| process_page(lo, hi, page, full, now))
+                .collect()
+        };
+
+        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut updated_pages: Vec<(usize, u64)> = Vec::new();
+        let mut exceeded = false;
+        for res in results.into_iter().flatten() {
+            let (at, title, runs, page, full, now) = res;
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            if runs.len() > *runs_left {
+                exceeded = true;
+                break;
+            }
+            *runs_left -= runs.len();
+            // SAFETY: inside `self.data`, `_before` held.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), title.len()) };
+            for (r, m) in runs {
+                held[r..r + m].copy_from_slice(&title[r..r + m]);
+                dirty_runs.push((at + r, at + r + m));
+                MERGED[1].fetch_add(1, Ordering::Relaxed);
+                MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+            }
+            if full {
+                updated_pages.push((page, now));
+            }
+        }
+        self.card_changed_many(&dirty_runs);
+        drop(_before);
+        if !updated_pages.is_empty() {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for (page, now) in updated_pages {
+                if let Some(slot) = copied.get_mut(page - base) {
+                    *slot = now;
+                }
+            }
+        }
+        exceeded
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -3361,6 +3750,28 @@ impl Shadow {
         }
     }
 
+    fn card_changed_many(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.reserve(ranges.len());
+        for &(from, to) in ranges {
+            if from >= to {
+                continue;
+            }
+            match dirty.last_mut() {
+                Some(last) if from <= last.1 && to >= last.0 => {
+                    *last = (last.0.min(from), last.1.max(to));
+                }
+                _ => dirty.push((from, to)),
+            }
+        }
+    }
+
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
@@ -3572,6 +3983,99 @@ impl Shadow {
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         n
+    }
+
+    /// Parallel AVX2 batch variant of [`card_merge_relay`](Self::card_merge_relay)
+    /// (`VICTORY_LAND=1`). `items` must be disjoint `(lo, gpu_ptr, len)` pieces
+    /// of this copy fetched from the card.
+    pub(crate) fn card_merge_relay_batch(
+        self: &Arc<Self>,
+        items: &[(usize, usize, usize)],
+        fetched_after: u64,
+    ) -> usize {
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if items.is_empty() {
+            return 0;
+        }
+        let start = self.start as usize;
+        let copy_len = self.len as usize;
+        let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let all_skip: Arc<Vec<(usize, usize)>> = Arc::new({
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            dirty
+                .iter()
+                .copied()
+                .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
+                .collect()
+        });
+        let total_written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunks = items.len().div_ceil(4).max(1);
+        let jobs: Vec<Box<dyn FnOnce() + Send>> = items
+            .chunks(chunks)
+            .map(|chunk| {
+                let chunk = chunk.to_vec();
+                let shadow = Arc::clone(self);
+                let all_skip = Arc::clone(&all_skip);
+                let total_written = Arc::clone(&total_written);
+                Box::new(move || {
+                    let mut title = Vec::new();
+                    let mut local_written = 0usize;
+                    for (lo, gpu_ptr, len) in chunk {
+                        if lo + len > copy_len {
+                            continue;
+                        }
+                        // SAFETY: disjoint 64 KiB pieces of this shadow; `_side` is held by caller.
+                        let gpu = unsafe { std::slice::from_raw_parts(gpu_ptr as *const u8, len) };
+                        let held = unsafe { std::slice::from_raw_parts_mut(shadow.data.add(lo), len) };
+                        let Some(first) = first_difference(gpu, held) else {
+                            shadow.walls_merged(len, 0);
+                            continue;
+                        };
+                        let last = last_difference(gpu, held).unwrap_or(first);
+                        let (at, n) = (lo + first, last + 1 - first);
+                        let (gpu_s, held_s) = (&gpu[first..=last], &mut held[first..=last]);
+                        let skip: Vec<(usize, usize)> = all_skip
+                            .iter()
+                            .copied()
+                            .filter(|&(a, b)| a < at + n && b > at)
+                            .collect();
+                        title.clear();
+                        title.resize(n, 0);
+                        let mapped = crate::host::read_into((start + at) as *const u8, &mut title);
+                        let as_read = (mapped && merge_race_on()).then(|| title.clone());
+                        let mut changed = false;
+                        for (a, b) in outside(at, at + n, skip) {
+                            let (a, b) = (a - at, b - at);
+                            changed |= merge_piece(&gpu_s[a..b], &mut held_s[a..b], &mut title[a..b]);
+                        }
+                        if !mapped || !changed {
+                            shadow.walls_merged(len, 0);
+                            continue;
+                        }
+                        crate::host::shaders_write(start + at, &title[..]);
+                        if !shadow.put_back_own(start + at, &title[..]) {
+                            crate::watch::writing(start + at, n);
+                            merge_race(
+                                as_read.as_deref(),
+                                (shadow.start, shadow.len),
+                                start + at,
+                                &title[..],
+                                "card relay",
+                            );
+                            crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                        }
+                        shadow.walls_merged(len, n);
+                        local_written += n;
+                    }
+                    total_written.fetch_add(local_written, Ordering::Relaxed);
+                }) as Box<dyn FnOnce() + Send>
+            })
+            .collect();
+        land_run(jobs);
+        total_written.load(Ordering::Relaxed)
     }
 }
 

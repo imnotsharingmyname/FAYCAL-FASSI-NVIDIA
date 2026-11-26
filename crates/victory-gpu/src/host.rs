@@ -3111,7 +3111,11 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         // flights twice a frame, 50 ms of the submitting thread.)
         static RUNS: OnceLock<usize> = OnceLock::new();
         let mut runs_left = *RUNS.get_or_init(|| {
-            std::env::var("VICTORY_MERGE_RUNS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(512, |n| n.clamp(1, 1 << 16))
+            let default = if crate::shadow::under_wide() { 4096 } else { 512 };
+            std::env::var("VICTORY_MERGE_RUNS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(default, |n| n.clamp(1, 1 << 16))
         });
         return spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
     }
@@ -4736,15 +4740,32 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-        let mut title = Vec::new();
         let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
-            // SAFETY: the mapping of the fetched bytes, `total` of them;
-            // the copy into it has run.
-            let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
-            shadow.walls_merged(gpu.len(), merged);
-            written += merged;
+        if crate::shadow::land_on() && pieces.len() >= 4 {
+            // Group disjoint 64 KiB pieces by host copy and land each copy's
+            // pieces in parallel with AVX2 (`VICTORY_LAND=1`).
+            let mut groups: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize, usize)>)> =
+                Vec::new();
+            for (shadow, lo, hi, at) in &pieces {
+                let entry = (*lo, data + *at as usize, hi - lo);
+                match groups.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                    Some((_, items)) => items.push(entry),
+                    None => groups.push((shadow.clone(), vec![entry])),
+                }
+            }
+            for (shadow, items) in groups {
+                written += shadow.card_merge_relay_batch(&items, after);
+            }
+        } else {
+            let mut title = Vec::new();
+            for (shadow, lo, hi, at) in &pieces {
+                // SAFETY: the mapping of the fetched bytes, `total` of them;
+                // the copy into it has run.
+                let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                shadow.walls_merged(gpu.len(), merged);
+                written += merged;
+            }
         }
         copy_back(1, written as u64);
         // Sends up to `after` are of no use to any later merge; with the
