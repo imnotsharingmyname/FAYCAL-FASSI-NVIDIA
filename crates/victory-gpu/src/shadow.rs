@@ -342,15 +342,40 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_card_for`], which this comes before.
+fn parse_bar_mb(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+}
+
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    *MOST.get_or_init(|| parse_bar_mb(std::env::var("VICTORY_WINDOWS_BAR_MB").ok().as_deref()))
+}
+
+/// Optional explicit VRAM headroom to keep free for textures/targets when
+/// placing windows in BAR memory (`VICTORY_WINDOWS_BAR_RESERVE_MB`; unset =
+/// keep 20% of the card's budget free, as in `window_card_for`).
+fn window_mapped_reserve() -> Option<u64> {
+    static RESERVE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
     })
+}
+
+fn window_mapped_fits(budget: u64, used: u64, size: u64, reserve: Option<u64>) -> bool {
+    let limit = match reserve {
+        Some(r) => budget.saturating_sub(r),
+        None => budget / 10 * 8,
+    };
+    used.saturating_add(size) <= limit
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// [alive count, refused by VRAM headroom, refused by MB cap].
+static WINDOW_MAPPED_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
@@ -361,16 +386,20 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && !window_mapped_fits(budget, used, size, window_mapped_reserve())
     {
+        WINDOW_MAPPED_STATS[1].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        WINDOW_MAPPED_STATS[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
-    if made.is_none() {
+    if made.is_some() {
+        WINDOW_MAPPED_STATS[0].fetch_add(1, Ordering::Relaxed);
+    } else {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     made
@@ -1753,6 +1782,16 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    if window_mapped_most() > 0 {
+        tracing::info!(
+            "windows in card BAR memory (VICTORY_WINDOWS_BAR_MB={}): {} alive {:.0} MB, {} refused by VRAM headroom, {} refused by cap",
+            window_mapped_most() >> 20,
+            WINDOW_MAPPED_STATS[0].load(Ordering::Relaxed),
+            WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            WINDOW_MAPPED_STATS[1].load(Ordering::Relaxed),
+            WINDOW_MAPPED_STATS[2].load(Ordering::Relaxed),
+        );
+    }
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -2365,6 +2404,7 @@ impl Drop for Shadow {
         let window = self.window;
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            WINDOW_MAPPED_STATS[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -4709,6 +4749,25 @@ mod window_tests {
         // The whole cell's window is the longest tail of all.
         let with_whole = [(cell, WINDOW), tail(0x8_0000)];
         assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1), Some((cell, WINDOW)));
+    }
+
+    #[test]
+    fn bar_window_budget_and_headroom() {
+        assert_eq!(super::parse_bar_mb(None), 0);
+        assert_eq!(super::parse_bar_mb(Some("")), 0);
+        assert_eq!(super::parse_bar_mb(Some("0")), 0);
+        assert_eq!(super::parse_bar_mb(Some("1536")), 1536 << 20);
+        assert_eq!(super::parse_bar_mb(Some(" 1024 ")), 1024 << 20);
+
+        let budget = 7250u64 << 20;
+        let win = 4u64 << 20;
+        // Default 20% reserve leaves 1450 MiB (limit 5800 MiB).
+        assert!(super::window_mapped_fits(budget, 5796 << 20, win, None));
+        assert!(!super::window_mapped_fits(budget, 5797 << 20, win, None));
+        // Explicit 768 MiB reserve (limit 6482 MiB) fits 1280 MiB of windows on top of 5200 MiB textures.
+        let reserve = Some(768u64 << 20);
+        assert!(super::window_mapped_fits(budget, 6478 << 20, win, reserve));
+        assert!(!super::window_mapped_fits(budget, 6479 << 20, win, reserve));
     }
 
     /// The setting takes powers of two from 64 KiB to 4 MiB; anything else

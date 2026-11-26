@@ -1500,6 +1500,13 @@ fn scratch_on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_BAR").is_some_and(|v| v == "1"))
 }
 
+/// Whether list upload buffers lie in card memory the CPU maps
+/// (`VICTORY_SEND_BAR=1`, off by default).
+fn send_on_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -6754,7 +6761,11 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(size)?;
+        let mapped = if send_on_card() { host.mapped_card_buffer(size, false) } else { None };
+        let (buffer, data) = match mapped {
+            Some(made) => made,
+            None => host.upload_buffer(size)?,
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -6774,7 +6785,11 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let mapped = if scratch_on_card() { host.mapped_card_buffer(len, false) } else { None };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => host.upload_buffer(len)?,
+            };
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -9262,5 +9277,33 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+
+    /// Verifies that the hardware adapter exposes `GPUUploadHeapSupported`
+    /// (ReBAR) and can allocate, map, and write a 4 MiB `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer.
+    #[test]
+    #[ignore = "probes hardware ReBAR GPU_UPLOAD heap support: run with --ignored --nocapture"]
+    fn gpu_upload_heap_supported_on_card() {
+        let Some(host) = super::host() else {
+            eprintln!("no host GPU available");
+            return;
+        };
+        let supported = host.mapped_card_memory();
+        let vmem = host.video_memory();
+        eprintln!(
+            "GPUUploadHeapSupported={supported}, video_memory={:?} MiB",
+            vmem.map(|v| v.map(|b| b >> 20))
+        );
+        assert!(supported, "expected GPUUploadHeapSupported on ReBAR-enabled adapter");
+        let size = 4u64 << 20;
+        let (buf, ptr) = host
+            .mapped_card_buffer(size, true)
+            .expect("mapped_card_buffer(4 MiB, true) failed");
+        // SAFETY: mapped 4 MiB buffer is valid for CPU writes.
+        unsafe {
+            std::ptr::write_bytes(ptr, 0xA5, 4096);
+            assert_eq!(ptr.read_volatile(), 0xA5);
+        }
+        drop(buf);
     }
 }
