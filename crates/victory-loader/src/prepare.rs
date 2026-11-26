@@ -42,6 +42,13 @@ impl PreparedImage {
         }
     }
 
+    /// The image file's `len` bytes at `rva` (before any patch), if they are
+    /// file-backed.
+    pub fn bytes_at(&self, rva: u32, len: usize) -> Option<&[u8]> {
+        let offset = self.info.rva_to_file_offset(rva)? as usize;
+        self.bytes.get(offset..offset.checked_add(len)?)
+    }
+
     /// Changes title code: each patch is (RVA, the bytes expected there,
     /// the bytes to write). Every expected run is checked before anything
     /// is written, so a patch made for another build of the title changes

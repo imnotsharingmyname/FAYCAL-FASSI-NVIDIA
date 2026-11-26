@@ -1,3 +1,58 @@
+# VIctory fork for 8 GB NVIDIA cards and 16 GB of RAM (MKmajster)
+
+A test build of [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (itself a fork of
+[Marvisak/VIctory](https://github.com/Marvisak/VIctory)) put together and measured on one ordinary PC:
+**RTX 3070 8 GB, Ryzen 5 5600, 16 GB RAM, Windows 11, Resizable BAR on.** The upstream README follows
+below this section.
+
+**This repository contains no game files, code or assets.** You need your own copy. It is not
+affiliated with or endorsed by the title's developer or publisher. AI-assisted (Claude Code, Gemini).
+
+## Where it stands (2026-11-27, Series S profile, opening scene)
+
+| | Usual frame | Notes |
+|---|---|---|
+| fxceless `main` ca8829f + switches of #1083 | about 150-160 ms | the starting point |
+| + this fork's levers (below), Resizable BAR on | **about 121-133 ms (7.5-8 fps)** | same picture, 0 errors in 5-10 min runs |
+
+Memory: about 17 GB private (the rest in the page file), 4.0 GB of PC memory shared with the card,
+6.5 GB of video memory. Not playable yet in the usual sense; good enough to test and compare.
+
+## What is in it (every lever is a `VICTORY_*` switch, off by default; `scripts/play-8gb.ps1` turns them on)
+
+- fxceless `main` ca8829f with pull requests #188, #258 (Series S), #883, #1016, #1014, #1020, #1032,
+  #798 (the title's own upscaler on Series S), #610 (texture levels dropped on 8 GB).
+- Renderer port 2 of [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)
+  (`VICTORY_PORT_DESCRIPTORS`): the title's descriptor stores mark their slots; `sync_heaps` 17 ms -> under 1 ms.
+  Its patch sites are checked by a hash of the title's bytes, not by the bytes themselves, and its
+  patching helper does not use the XCL-derived `console_insn.rs`.
+- Under-writes merge on several threads (`VICTORY_UNDER_WIDE`), copy-backs landed off the submitting
+  thread (`VICTORY_LAND`), a shared guards lock (`VICTORY_PORT_GUARD`), indirect clamps hoisted after
+  compute (`VICTORY_HOIST_CLAMPS`), `VICTORY_ASYNC_PRESENT` keeping the Series S second plane.
+- Memory windows in video memory through Resizable BAR (`VICTORY_WINDOWS_BAR_MB`, from
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)) with a reserve and
+  eviction under pressure; window reuse (#1362); write-watch queries by reservation (#1365).
+- Renderer ports 1 and 5 are in the tree but stay off: on NVIDIA they made the card slower here (#389).
+
+Measurements and what did not help are in [#1083](https://github.com/fxceless/victory-fork/issues/1083)
+and [#1387](https://github.com/fxceless/victory-fork/issues/1387).
+
+## Build and run
+
+```powershell
+cargo build --profile diag -p victory --features diagnostics
+target\diagictory.exe translate "<your copy>\shaders.rpf" --warm all     # once per build: every shader translated, minutes
+scripts\play-8gb.ps1 -Exe "<path of your own copy's executable>"
+```
+
+The first run in the world builds pipelines and stutters; the second is the one to measure. Please
+report frame times with your card, CPU and RAM (the log's `usual frame` line), and anything drawn wrong.
+
+**Licence note:** `crates/victory-loader/src/console_insn.rs` comes from upstream and says it is ported
+from XCL (GPL-2.0-only); it emulates instructions an Intel CPU lacks. The rest is GPL-3.0-or-later as VIctory.
+
+---
+
 # VIctory fork (work in progress)
 
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a

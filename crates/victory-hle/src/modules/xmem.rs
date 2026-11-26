@@ -1337,7 +1337,7 @@ static ARRANGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic:
 /// reservation), so that the reservation becomes one stretch of the section
 /// and the GPU side can open it as one heap.
 ///
-/// the title takes all the pages of its 185 MB heap in one call
+/// The title takes all the pages of its 185 MB heap in one call
 /// and maps its five pieces in another order than their addresses (run
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and

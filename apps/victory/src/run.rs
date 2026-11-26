@@ -410,7 +410,16 @@ fn apply_title_patches(
     let mut names = Vec::new();
     if std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0") {
         for p in build.map_or(&[][..], |b| b.patches) {
-            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+            // The bytes there are checked by their hash: another build of the
+            // title, whose bytes differ, is refused as before.
+            let there = prepared.bytes_at(p.rva, p.write.len()).map(<[u8]>::to_vec).unwrap_or_default();
+            anyhow::ensure!(
+                victory_game::fnv1a(&there) == p.expect_fnv,
+                "title patch '{}': the bytes at {:#x} are not the expected ones (another build?)",
+                p.name,
+                p.rva
+            );
+            patches.push((p.rva, there, p.write.to_vec()));
             names.push(p.name.to_owned());
         }
     }

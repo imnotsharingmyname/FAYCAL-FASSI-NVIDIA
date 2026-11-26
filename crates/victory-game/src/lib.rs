@@ -23,7 +23,9 @@ pub struct CodePatch {
     /// Our name for it, as logged.
     pub name: &'static str,
     pub rva: u32,
-    pub expect: &'static [u8],
+    /// FNV-1a (64 bits, [`fnv1a`]) of the bytes expected at `rva`, as long
+    /// as `write`: the title's own bytes are checked, not kept here.
+    pub expect_fnv: u64,
     pub write: &'static [u8],
 }
 
@@ -46,17 +48,22 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         CodePatch {
             name: "upscaler choice",
             rva: 0x7e_93f0,
-            expect: &[0, 0, 0, 0, 0, 0],
+            expect_fnv: 0xeff286731c1751bf,
             write: UPSCALER_6,
         },
         CodePatch {
             name: "upscaler choice (the per-frame copy)",
             rva: 0x540_0190,
-            expect: &[0, 0, 0, 0, 0, 0],
+            expect_fnv: 0xf26394731e2a2711,
             write: UPSCALER_6,
         },
     ],
 }];
+
+/// FNV-1a, 64 bits: what a patch's expected bytes are checked against.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
 
 /// Looks up a build by the BLAKE3 hash of its executable.
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
@@ -80,7 +87,7 @@ mod tests {
             );
             for patch in build.patches {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
-                assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
+                assert!(!patch.write.is_empty(), "{}", patch.name);
             }
         }
         assert!(identify("00").is_none());
