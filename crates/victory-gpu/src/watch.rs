@@ -398,6 +398,28 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // Renderer port #6 (65f9707d): view memory queried without guards (e.g.
+    // texture pass) would always be refused by GetWriteWatch; skip the kernel
+    // call and journal lock immediately.
+    if !guarded && port_guard() && known_view(first * PAGE) {
+        return None;
+    }
+    // Renderer port #6: if every block in the range is already guarded and
+    // clean under the shared read lock, avoid holding JOURNAL across guard()
+    // so parallel Batch::flush workers run concurrently. Taking JOURNAL briefly
+    // afterwards still serializes with any writer finishing j.written updates.
+    if guarded && port_guard() && guard_clean_fast(first * PAGE, last * PAGE) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WatchKnownView, 1);
+        let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        return Some((
+            j.asked,
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        ));
+    }
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
@@ -664,6 +686,30 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
 /// copy took it (diagnostics of `VICTORY_BACK_OWN_CHECK`).
 pub(crate) fn clean(page: usize) -> bool {
     guards_read().clean.contains(&page)
+}
+
+/// Fast shared-read check for renderer port #6: true when `start`'s block is
+/// known view memory and every block in `[start, end)` is currently clean.
+/// Called without `JOURNAL` held so parallel refresh threads do not serialize.
+fn guard_clean_fast(start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ask_always = *ASK.get_or_init(|| {
+        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    });
+    if ask_always {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let g = guards_read();
+    let is_known = g.protected.contains(&first)
+        || g.absent.contains(&first)
+        || (view_known() && g.viewed.contains(&first));
+    is_known && g.clean.range(first..last).count() == last - first
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -1814,5 +1860,34 @@ mod mapping_tests {
         let mut g = super::guards();
         g.protected.remove(&block);
         g.clean.remove(&block);
+    }
+
+    #[test]
+    fn guard_clean_fast_checks_clean_views_without_journal_lock() {
+        let block = 0x7ffe_8000usize;
+        let addr = block * super::BLOCK;
+        {
+            let mut g = super::guards();
+            g.protected.insert(block);
+            g.clean.insert(block);
+            g.protected.insert(block + 1);
+            g.clean.insert(block + 1);
+        }
+        // Hold JOURNAL on this thread while another thread runs guard_clean_fast:
+        // must complete without blocking on JOURNAL.
+        let _j = super::JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = std::thread::spawn(move || {
+            super::guard_clean_fast(addr, addr + 2 * super::BLOCK)
+                && !super::guard_clean_fast(addr, addr + 3 * super::BLOCK)
+        })
+        .join()
+        .unwrap();
+        drop(_j);
+        assert!(ok);
+        let mut g = super::guards();
+        g.protected.remove(&block);
+        g.clean.remove(&block);
+        g.protected.remove(&(block + 1));
+        g.clean.remove(&(block + 1));
     }
 }
