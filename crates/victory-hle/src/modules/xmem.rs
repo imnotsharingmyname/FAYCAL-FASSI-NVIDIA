@@ -1936,7 +1936,7 @@ mod tests {
         assert!(!base.is_null() && (base as usize) < 1 << 32);
         assert!(LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize), "the reservation is known");
         let pages = allocate(4);
-        let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
+        let index = |number: usize| physical().pages.get(&number).map(|s| s.index);
         let at = |page: usize| base.wrapping_byte_add(page * PAGE);
         // The last two pages' place first, from the array's start.
         arrange(at(2) as usize, &pages[..2]);
