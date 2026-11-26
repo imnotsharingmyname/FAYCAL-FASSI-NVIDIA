@@ -2338,6 +2338,11 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Whether this shadow is backed directly by title memory in place.
+    pub(crate) fn in_place(&self) -> bool {
+        self.place.is_some()
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
         address.checked_sub(self.start).filter(|&at| at < self.len)

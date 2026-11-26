@@ -1776,6 +1776,22 @@ impl HostHeap {
         }
     }
 
+    /// Makes slot `index` (a dynamic one) show a copied constant buffer in
+    /// `buffer` at `gpu`: as a raw SRV when renderer port 5 (`VICTORY_PORT_CBV=1`)
+    /// is enabled, or as a regular CBV otherwise.
+    pub(crate) fn constant_at_buffer(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+    ) {
+        if crate::port_cbv::on() && self.constant_raw_at(index, buffer, gpu, size) {
+            return;
+        }
+        self.constant_at(index, gpu, size);
+    }
+
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory (the list's own, which it holds).
     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
@@ -1790,6 +1806,23 @@ impl HostHeap {
             host.device
                 .CreateConstantBufferView(Some(&desc), self.cpu(index))
         };
+    }
+
+    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic one)
+    /// a raw SRV of `size` bytes at `gpu` inside `buffer` (16-byte aligned,
+    /// no 256-byte copy required). Returns `false` if alignment/bounds reject it.
+    pub(crate) fn constant_raw_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+    ) -> bool {
+        if !make_constant_raw(buffer, gpu, size, self.cpu(index)) {
+            return false;
+        }
+        self.keep(index, Some(buffer.clone()));
+        true
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -2738,6 +2771,54 @@ fn twin_uav(
     Some(desc)
 }
 
+/// Clamped constant-buffer byte count (up to 64 KiB, rounded to 256).
+fn constant_bytes(size: u32) -> u32 {
+    const LARGEST: u32 = 64 << 10;
+    size.min(LARGEST).next_multiple_of(256)
+}
+
+/// Renderer port 5 ([`crate::port_cbv`]): writes a raw SRV of `size` bytes at
+/// `gpu` inside `buffer` directly into `at` (requires 16-byte alignment).
+fn make_constant_raw(
+    buffer: &ID3D12Resource,
+    gpu: u64,
+    size: u32,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+    let Some(offset) = gpu
+        .checked_sub(base)
+        .filter(|&o| o < width && crate::port_cbv::raw_ok(o))
+    else {
+        return false;
+    };
+    let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+    if bytes == 0 {
+        return false;
+    }
+    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 4,
+                NumElements: (bytes / 4) as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: valid heap slot and in-bounds buffer range.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(buffer, Some(&raw), at)
+    };
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -2747,6 +2828,13 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
+            if crate::port_cbv::on() {
+                if make_constant_raw(&shadow.buffer, gpu, size, at) {
+                    crate::port_cbv::twinned();
+                    return Some(Some(shadow.buffer.clone()));
+                }
+                return None;
+            }
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),

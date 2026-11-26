@@ -2828,12 +2828,33 @@ impl State {
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                        // Renderer port 5: title memory in place is read directly
+                        // as raw bytes without copying to scratch upload memory.
+                        if crate::port_cbv::in_place_on() {
+                            match crate::shadow::find(address, u64::from(size))
+                                .filter(|s| s.in_place())
+                            {
+                                Some(shadow) => {
+                                    if host.constant_raw_at(
+                                        index,
+                                        &shadow.buffer,
+                                        shadow.gpu(address),
+                                        size,
+                                    ) {
+                                        crate::port_cbv::in_place(size);
+                                        continue;
+                                    }
+                                    crate::port_cbv::copied(false);
+                                }
+                                None => crate::port_cbv::copied(true),
+                            }
+                        }
+                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
                         };
                         list.defer_fill(to, address as *const u8, size as usize);
-                        host.constant_at(index, gpu, size);
+                        host.constant_at_buffer(index, &buffer, gpu, size);
                     }
                     Some(view) => {
                         host.make_at(index, &view);
