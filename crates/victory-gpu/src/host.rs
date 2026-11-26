@@ -7116,7 +7116,11 @@ impl HostList {
 /// they are for the title's threads.
 fn wide_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_REFRESH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_WIDE_REFRESH").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::watch::port_guard(),
+    })
 }
 
 /// Whether a range of a host copy brought up to date in a submission is
@@ -7333,11 +7337,34 @@ impl Batch {
             for (shadow, from, to) in &self.refreshes {
                 Self::brought(&mut self.current, shadow, *from, *to);
             }
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
-                .collect();
+            // Group refreshes into ~12 coarse batches to avoid hundreds of tiny
+            // queue pops and allocations per submission.
+            let items: Vec<_> = self.refreshes.drain(..).collect();
+            let batches = if crate::watch::port_guard() && items.len() > 24 {
+                items.len().div_ceil(12).max(1)
+            } else {
+                1
+            };
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = if batches > 1 {
+                items
+                    .chunks(batches)
+                    .map(|chunk| {
+                        let chunk = chunk.to_vec();
+                        Box::new(move || {
+                            for (shadow, from, to) in chunk {
+                                Self::update(&shadow, from, to);
+                            }
+                        }) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect()
+            } else {
+                items
+                    .into_iter()
+                    .map(|(shadow, from, to)| {
+                        Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect()
+            };
             crate::shadow::wide_run(jobs);
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             let over = summed.saturating_sub(started.elapsed().as_micros() as u64);
