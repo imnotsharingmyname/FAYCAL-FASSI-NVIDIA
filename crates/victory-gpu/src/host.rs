@@ -6501,6 +6501,11 @@ impl HostList {
         self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
     }
 
+    /// Whether this list's gather prelude has already been closed.
+    pub(crate) fn gather_closed(&self) -> bool {
+        self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     /// A slot for the record at `offset` of the host copy `src` in the
     /// scratch buffer the list's prelude fills (`crate::indirect::gather`,
     /// which checked the record): the buffer and the slot's place in it.

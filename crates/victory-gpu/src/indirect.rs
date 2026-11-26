@@ -559,6 +559,25 @@ fn record_clamp_as(
     true
 }
 
+/// Whether indirect draws arriving after a list's gather prelude was closed
+/// (e.g. after a compute dispatch) split into a fresh list part so their clamps
+/// run batched in the new part's gather prelude instead of inline per draw
+/// (`VICTORY_HOIST_CLAMPS=1`, off by default).
+pub(crate) fn hoist_clamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_hoist_flag(std::env::var("VICTORY_HOIST_CLAMPS").ok().as_deref()))
+}
+
+fn parse_hoist_flag(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Counts list splits performed for `VICTORY_HOIST_CLAMPS=1`.
+pub(crate) static HOIST_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The most records of one argument buffer gathered for a list
 /// ([`gather`]): a multiple of the clamp's 64 threads a group, so that the
 /// threads past the last record read inside the table.
@@ -3113,6 +3132,21 @@ void work() {
             let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1).max(1);
             (ticks as f64 * 1e6 / frequency as f64 / f64::from(drawn.max(1)), recording)
         }
+    }
+
+    #[test]
+    fn hoist_clamps_flag_parsing() {
+        assert!(!super::parse_hoist_flag(None));
+        assert!(!super::parse_hoist_flag(Some("")));
+        assert!(!super::parse_hoist_flag(Some("0")));
+        assert!(!super::parse_hoist_flag(Some("false")));
+        assert!(!super::parse_hoist_flag(Some("off")));
+        assert!(!super::parse_hoist_flag(Some("2")));
+        assert!(super::parse_hoist_flag(Some("1")));
+        assert!(super::parse_hoist_flag(Some(" 1 ")));
+        assert!(super::parse_hoist_flag(Some("true")));
+        assert!(super::parse_hoist_flag(Some("YES")));
+        assert!(super::parse_hoist_flag(Some("On")));
     }
 
     #[test]

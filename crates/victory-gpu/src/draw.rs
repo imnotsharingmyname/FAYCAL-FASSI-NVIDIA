@@ -308,11 +308,12 @@ pub(crate) static WINDOW_WHY: [std::sync::atomic::AtomicU64; 14] = [const { std:
 pub(crate) fn window_line(frames: f64) {
     let n: Vec<f64> = WINDOW_WHY.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
     let g: Vec<f64> = crate::indirect::GATHER_NONE.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    let hoist_cuts = crate::indirect::HOIST_CUTS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0);
     tracing::info!(
         "indirect commands per frame by their clamp: {:.0} read from a window (no pass of ours); a pass of ours for {:.0}: {:.0} dispatches, {:.0} of more than one record, {:.0} with a count \
          buffer, {:.0} whose shaders can store to buffers, {:.0} first on their list, {:.0} with no window on their argument buffer, {:.0} off the window's walk, {:.0} past the window's end; \
          {:.0} records clamped by those passes; {:.0} of the passes opened a window at a remembered step (VICTORY_WINDOW_JUMP=1), {:.0} of those windows were read by no draw; \
-         {:.0} read a record gathered for their list's prelude (VICTORY_INDIRECT_GATHER=1), {:.0} asked for one and got none          (no fit for the clamp {:.0}, the list had stopped gathering {:.0}, too many buffers {:.0}, the set full {:.0}, no buffer {:.0})",
+         {:.0} read a record gathered for their list's prelude (VICTORY_INDIRECT_GATHER=1), {:.0} asked for one and got none          (no fit for the clamp {:.0}, the list had stopped gathering {:.0}, too many buffers {:.0}, the set full {:.0}, no buffer {:.0}); hoist cuts {:.1}",
         n[0],
         n[1..9].iter().sum::<f64>(),
         n[1],
@@ -333,6 +334,7 @@ pub(crate) fn window_line(frames: f64) {
         g[2],
         g[3],
         g[4],
+        hoist_cuts,
     );
 }
 
@@ -870,6 +872,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.window = None;
+        self.window_read = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3110,6 +3114,41 @@ impl State {
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
+    /// Whether an indirect draw would benefit from splitting into a fresh list
+    /// part with an open gather prelude (`VICTORY_HOIST_CLAMPS=1`).
+    pub(crate) fn wants_gather_cut(
+        &self,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        const DISPATCH: u32 = 2;
+        if !gathers() || kind == DISPATCH || max != 1 || count.is_some() {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if p.compute || p.stages.iter().any(|stage| stage.translated().stores) {
+            return false;
+        }
+        if let Some(w) = self.window.as_ref()
+            && let Some(args) = crate::shadow::find_any(arguments, u64::from(stride))
+        {
+            let offset = args.offset(arguments);
+            if w.copy == args.id()
+                && w.kind == kind
+                && w.stride == stride
+                && offset >= w.base
+                && (offset - w.base) % u64::from(w.step) == 0
+                && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
         &mut self,

@@ -343,6 +343,55 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Splits the list into a new host command list with a fresh open gather
+/// prelude (`VICTORY_HOIST_CLAMPS=1`) when an indirect draw arrives after
+/// earlier compute/store work closed gathering on the current part.
+#[cfg(windows)]
+fn cut_for_gather(this: This, (kind, stride, max): (u32, u32, u32), arguments: u64, count: Option<u64>) -> bool {
+    const MAX_HOIST_PARTS: usize = 16;
+    if this.is_null() || !crate::indirect::hoist_clamps() || !crate::queue::cuts() {
+        return false;
+    }
+    // SAFETY: valid title command list being recorded by one thread.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    if !current.gather_closed() || current.untouched() || list.earlier.len() >= MAX_HOIST_PARTS {
+        return false;
+    }
+    if !list
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wants_gather_cut((kind, stride, max), arguments, count)
+    {
+        return false;
+    }
+    let Some(fresh) = fresh_list() else {
+        return false;
+    };
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+    let n = crate::indirect::HOIST_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 4 {
+        tracing::info!(
+            parts = list.earlier.len() + 1,
+            "indirect clamps hoisted via fresh gather prelude part (VICTORY_HOIST_CLAMPS=1)"
+        );
+    }
+    true
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]
@@ -1873,6 +1922,9 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if kind != DISPATCH && max == 1 && counter.is_none() {
+            cut_for_gather(this, (kind, stride, max), address, counter);
+        }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
