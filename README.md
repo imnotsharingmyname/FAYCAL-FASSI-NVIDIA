@@ -41,7 +41,7 @@ and [#1387](https://github.com/fxceless/victory-fork/issues/1387).
 
 ```powershell
 cargo build --profile diag -p victory --features diagnostics
-target\diagictory.exe translate "<your copy>\shaders.rpf" --warm all     # once per build: every shader translated, minutes
+target\diag\victory.exe translate "<your copy>\shaders.rpf" --warm all     # once per build: every shader translated, minutes
 scripts\play-8gb.ps1 -Exe "<path of your own copy's executable>"
 ```
 
