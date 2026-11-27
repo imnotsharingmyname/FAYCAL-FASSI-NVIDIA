@@ -10154,7 +10154,12 @@ impl Host {
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture_overlay = {
+                static ON: OnceLock<bool> = OnceLock::new();
+                *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_OVERLAY").is_some_and(|v| v == "1"))
+            };
+            #[cfg(feature = "diagnostics")]
+            let capture = (!capture_overlay && crate::capture::wanted(frame))
                 .then(|| {
                     if composed {
                         list.ResourceBarrier(&[transition(
@@ -10188,6 +10193,23 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
+            #[cfg(feature = "diagnostics")]
+            let capture = if capture_overlay && crate::capture::wanted(frame) {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let res = crate::capture::read_back(&self.device, list, &back);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                res
+            } else {
+                capture
+            };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
