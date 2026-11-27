@@ -236,18 +236,22 @@ fn step_writes(d: &Does) -> Option<(usize, usize)> {
 /// `Taken.steps` instead of leaving `HostList`'s CPU `Step::Fill` to read `dst`.
 fn forward_placed(does: &mut [Does]) -> Vec<bool> {
     let mut forwarded = vec![false; does.len()];
-    for i in 1..does.len() {
+    // Track only the steps seen so far that actually write title memory (~20 per
+    // submission rather than scanning all ~9,700 non-writing Fill/Refresh steps).
+    let mut writers: Vec<(usize, (usize, usize))> = Vec::new();
+    for i in 0..does.len() {
+        if let Some(w) = step_writes(&does[i]) {
+            writers.push((i, w));
+            continue;
+        }
         let Does::Fill { src: f_src, len: f_len, to: true, .. } = does[i] else {
             continue;
         };
-        if f_len == 0 {
+        if f_len == 0 || writers.is_empty() {
             continue;
         }
         let target = (f_src, f_src + f_len);
-        for p in (0..i).rev() {
-            let Some(w) = step_writes(&does[p]) else {
-                continue;
-            };
+        for &(p, w) in writers.iter().rev() {
             if !meet(w, target) {
                 continue;
             }
@@ -258,7 +262,10 @@ fn forward_placed(does: &mut [Does]) -> Vec<bool> {
                 let new_src = p_src + (f_src - dst);
                 let new_range = (new_src, new_src + f_len);
                 let clean = !meet((dst, dst + p_len), new_range)
-                    && !(0..p).any(|k| step_writes(&does[k]).is_some_and(|kw| meet(kw, new_range)));
+                    && !writers
+                        .iter()
+                        .take_while(|&&(k, _)| k < p)
+                        .any(|&(_, kw)| meet(kw, new_range));
                 if clean {
                     does[i] = Does::Fill { src: new_src, len: f_len, asked: true, to: true };
                     forwarded[i] = true;

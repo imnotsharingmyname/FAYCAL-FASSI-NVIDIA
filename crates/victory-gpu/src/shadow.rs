@@ -3986,6 +3986,82 @@ impl Shadow {
         same
     }
 
+    /// Filters `refreshes` in place on the submitting thread, dropping ranges
+    /// known to copy nothing while amortizing `pending`/`copied`/`ranged`
+    /// locks across consecutive entries of the same `Shadow`. Returns how many
+    /// unchanged entries were removed.
+    pub(crate) fn retain_stale(refreshes: &mut Vec<(Arc<Self>, usize, usize)>) -> usize {
+        let before = refreshes.len();
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < refreshes.len() {
+            let shadow = refreshes[i].0.clone();
+            let mut end_run = i + 1;
+            while end_run < refreshes.len() && Arc::ptr_eq(&refreshes[end_run].0, &shadow) {
+                end_run += 1;
+            }
+            if shadow.place.is_some() {
+                i = end_run;
+                continue;
+            }
+            let watched = matches!(shadow.watched.load(Ordering::Relaxed), 1 | GUARDED);
+            if !watched {
+                for k in i..end_run {
+                    let (_, from, to) = refreshes[k];
+                    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+                    if from.max(start) < to.min(end) {
+                        if write != k {
+                            refreshes.swap(write, k);
+                        }
+                        write += 1;
+                    }
+                }
+                i = end_run;
+                continue;
+            }
+            let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+            let base = start / PAGE;
+            let pending = shadow.pending.read().unwrap_or_else(|e| e.into_inner());
+            let copied = shadow.copied.read().unwrap_or_else(|e| e.into_inner());
+            let ranged = *shadow.ranged.read().unwrap_or_else(|e| e.into_inner());
+            for k in i..end_run {
+                let (_, raw_from, raw_to) = refreshes[k];
+                let (from, to) = (raw_from.max(start), raw_to.min(end));
+                if from >= to {
+                    continue;
+                }
+                let has_pending = pending.iter().any(|&(a, e)| a < to && e > from);
+                let same = if has_pending {
+                    false
+                } else {
+                    let r_max = ranged
+                        .iter()
+                        .filter(|r| r.0 <= from && to <= r.1)
+                        .map(|r| r.2)
+                        .max()
+                        .unwrap_or(0);
+                    crate::watch::nothing_new(from, to, base, &copied, r_max)
+                };
+                if same {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from) as u64);
+                    }
+                } else {
+                    if write != k {
+                        refreshes.swap(write, k);
+                    }
+                    write += 1;
+                }
+            }
+            i = end_run;
+        }
+        refreshes.truncate(write);
+        before - write
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {

@@ -4488,7 +4488,7 @@ impl State {
                 continue;
             };
             let mut inline_sel = [0u32; 8];
-            let mut heap_sel: Vec<u32> = Vec::new();
+            let mut heap_sel: Vec<u32>;
             let selected: &[u32] = if group.indexed.is_empty() {
                 &[]
             } else if group.indexed.len() <= inline_sel.len() {
