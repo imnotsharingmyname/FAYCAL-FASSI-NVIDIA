@@ -3077,6 +3077,14 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        if !room {
+            // Give idle textures and host copies one immediate chance to leave
+            // before refusing new texture slots (fxceless#1269).
+            crate::shadow::let_go_idle();
+            crate::resource::let_go_idle();
+            crate::texture::let_go_idle();
+            room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
