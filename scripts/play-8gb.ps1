@@ -67,7 +67,7 @@ $effectiveCardBuffersMB = if ($CardBuffersMB -gt 0) {
 } elseif ($FrameGen) {
     896
 } else {
-    1024
+    1344
 }
 
 $console = if ($seriesS) { 'series-s' } else { 'series-x' }

@@ -215,8 +215,59 @@ enum Does {
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
     Placed { dst: usize, src: usize, len: usize },
+    /// A shader UAV write inside a list, ordering in-list placed copies.
+    GpuWrite { from: usize, to: usize },
     /// Anything, anywhere.
     Run,
+}
+
+fn step_writes(d: &Does) -> Option<(usize, usize)> {
+    match *d {
+        Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } => Some((dst, dst + len)),
+        Does::GpuWrite { from, to } => Some((from, to)),
+        _ => None,
+    }
+}
+
+/// Redirects fills whose bytes were just written whole by an earlier placed
+/// copy (`Does::Placed`) in the submission with no intervening write to `dst`
+/// and no earlier write to `src`: the bytes at `dst` after that placed copy
+/// are `src + (f_src - dst)`. Marks `asked = true` so `plan` includes them in
+/// `Taken.steps` instead of leaving `HostList`'s CPU `Step::Fill` to read `dst`.
+fn forward_placed(does: &mut [Does]) -> Vec<bool> {
+    let mut forwarded = vec![false; does.len()];
+    for i in 1..does.len() {
+        let Does::Fill { src: f_src, len: f_len, to: true, .. } = does[i] else {
+            continue;
+        };
+        if f_len == 0 {
+            continue;
+        }
+        let target = (f_src, f_src + f_len);
+        for p in (0..i).rev() {
+            let Some(w) = step_writes(&does[p]) else {
+                continue;
+            };
+            if !meet(w, target) {
+                continue;
+            }
+            if let Does::Placed { dst, src: p_src, len: p_len } = does[p]
+                && dst <= f_src
+                && f_src + f_len <= dst + p_len
+            {
+                let new_src = p_src + (f_src - dst);
+                let new_range = (new_src, new_src + f_len);
+                let clean = !meet((dst, dst + p_len), new_range)
+                    && !(0..p).any(|k| step_writes(&does[k]).is_some_and(|kw| meet(kw, new_range)));
+                if clean {
+                    does[i] = Does::Fill { src: new_src, len: f_len, asked: true, to: true };
+                    forwarded[i] = true;
+                }
+            }
+            break;
+        }
+    }
+    forwarded
 }
 
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -449,7 +500,8 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 },
                 Step::Run(_) => Does::Run,
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-                Step::GpuWrite(..) | Step::Host(..) => continue,
+                &Step::GpuWrite(_, at, len) => Does::GpuWrite { from: at, to: at.saturating_add(len) },
+                Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
         }
@@ -472,7 +524,8 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (mut does, steps) = does_of(&written, runs);
+    let _ = forward_placed(&mut does);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -509,6 +562,14 @@ fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
     match list.deferred().copies.get(step.1)? {
         Step::Fill(_, _, _, to) => to.clone(),
+        _ => None,
+    }
+}
+
+fn fill_dst(runs: &[&HostList], step: (usize, usize)) -> Option<usize> {
+    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
+    match list.deferred().copies.get(step.1)? {
+        &Step::Fill(dst, _, _, _) => Some(dst),
         _ => None,
     }
 }
@@ -695,7 +756,8 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, steps) = does_of(written, runs);
+        let (mut does, steps) = does_of(written, runs);
+        let forwarded = forward_placed(&mut does);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
@@ -711,6 +773,7 @@ impl Host {
             all
         };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
+        let mut cpu_fills: Vec<(usize, usize, usize)> = Vec::new();
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
         let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
@@ -731,11 +794,24 @@ impl Host {
             }
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
-                None => {
-                    let from = holder(&writers, src, src + len)?;
-                    held.insert((src, len), from.clone());
-                    from
-                }
+                None => match holder(&writers, src, src + len) {
+                    Ok(from) => {
+                        held.insert((src, len), from.clone());
+                        from
+                    }
+                    Err(e) => {
+                        if forwarded[i]
+                            && !read_blocked(written, src, len)
+                            && matches!(fill_to(runs, steps[i]), Some(FillTo::Slot(..)))
+                            && mapped(src, src + len, &mut room)
+                            && let Some(upload_dst) = fill_dst(runs, steps[i])
+                        {
+                            cpu_fills.push((upload_dst, src, len));
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                },
             };
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
             let at = match places.get(&place) {
@@ -818,47 +894,55 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
-        let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
-                let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-                // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
+        if !ops.is_empty() {
+            let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+            for level in 0..=levels {
+                let mut reads = Vec::new();
+                let mut writes = Vec::new();
+                for op in ops.iter().filter(|op| op.level == level) {
+                    let len = op.len as u64;
+                    let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
+                    // (Each place once.)
+                    if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
+                        reads.push(read);
+                    }
+                    match &op.to {
+                        To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                        To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                        To::Slot(..) => {}
+                    }
                 }
-                match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) => {}
-                }
+                record(level == 0, &own.list.list, &own.between, &reads, &writes);
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
+        for &(upload_dst, src, len) in &cpu_fills {
+            copy_mapped(upload_dst as *mut u8, src as *const u8, len, false);
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        if !ops.is_empty() {
+            let parts = if ops.len() < 256 { 1 } else { 8 };
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
-            }
-        });
+            });
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
-        DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
+        DONE[0].fetch_add((ops.len() - copies + cpu_fills.len()) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
-        DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        let cpu_bytes: u64 = cpu_fills.iter().map(|&(_, _, len)| len as u64).sum();
+        DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum::<u64>() + cpu_bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -1343,5 +1427,26 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn fill_behind_placed_copy_forwards_when_unoverwritten() {
+        let mut ok = [
+            Does::Placed { dst: 0x2000, src: 0x9000, len: 256 },
+            Does::Fill { src: 0x2040, len: 64, asked: true, to: true },
+        ];
+        let fwd = forward_placed(&mut ok);
+        assert_eq!(fwd, [false, true]);
+        assert_eq!(ok[1], Does::Fill { src: 0x9040, len: 64, asked: true, to: true });
+        assert!(plan(&ok, 2, true, &mut None).is_ok());
+
+        let mut clobbered = [
+            Does::Placed { dst: 0x2000, src: 0x9000, len: 256 },
+            Does::GpuWrite { from: 0x2050, to: 0x2060 },
+            Does::Fill { src: 0x2040, len: 64, asked: true, to: true },
+        ];
+        let fwd = forward_placed(&mut clobbered);
+        assert_eq!(fwd, [false, false, false]);
+        assert_eq!(plan(&clobbered, 2, true, &mut None), Err(BEHIND_PLACED));
     }
 }

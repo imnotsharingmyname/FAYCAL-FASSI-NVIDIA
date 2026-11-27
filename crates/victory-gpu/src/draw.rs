@@ -41,6 +41,8 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    // O(1) flat lookup for descriptor < direct_entry.len() (u16::MAX = none).
+    direct_entry: Vec<u16>,
 }
 
 impl TablePlan {
@@ -61,6 +63,7 @@ impl TablePlan {
                 max_dword: 0,
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
+                direct_entry: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
@@ -82,13 +85,28 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            let max_desc = (group.max_dword / 8) as usize;
+            if max_desc < 512 && group.entries.len() < usize::from(u16::MAX) {
+                let mut flat = vec![u16::MAX; max_desc + 1];
+                for &(desc, idx) in &group.by_descriptor {
+                    if let Some(slot) = flat.get_mut(desc as usize) {
+                        *slot = idx as u16;
+                    }
+                }
+                group.direct_entry = flat;
+            }
         }
         Self { groups, direct }
     }
 }
 
 impl TableGroup {
+    #[inline]
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
+        if !self.direct_entry.is_empty() {
+            let idx = *self.direct_entry.get(descriptor as usize)?;
+            return (idx != u16::MAX).then(|| &self.entries[usize::from(idx)]);
+        }
         let i = self
             .by_descriptor
             .binary_search_by_key(&descriptor, |item| item.0)
@@ -4469,22 +4487,49 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
+            let mut inline_sel = [0u32; 8];
+            let mut heap_sel: Vec<u32> = Vec::new();
+            let selected: &[u32] = if group.indexed.is_empty() {
+                &[]
+            } else if group.indexed.len() <= inline_sel.len() {
+                let mut len = 0usize;
+                for index in &group.indexed {
                     let constant = self.user_value(
                         compute,
                         index.constant_slot,
                         RootType::Constants,
                         index.constant_dword,
                     );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+                    inline_sel[len] = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    len += 1;
+                }
+                inline_sel[..len].sort_unstable();
+                let mut out = 1usize;
+                for r in 1..len {
+                    if inline_sel[r] != inline_sel[out - 1] {
+                        inline_sel[out] = inline_sel[r];
+                        out += 1;
+                    }
+                }
+                &inline_sel[..out]
+            } else {
+                heap_sel = group
+                    .indexed
+                    .iter()
+                    .map(|index| {
+                        let constant = self.user_value(
+                            compute,
+                            index.constant_slot,
+                            RootType::Constants,
+                            index.constant_dword,
+                        );
+                        index.byte_offset.wrapping_add(constant << index.shift) / 32
+                    })
+                    .collect();
+                heap_sel.sort_unstable();
+                heap_sel.dedup();
+                &heap_sel
+            };
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -4528,7 +4573,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
