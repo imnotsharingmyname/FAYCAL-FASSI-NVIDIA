@@ -65,7 +65,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            if budget >= BLOCK && budget <= (8_500u64 << 20) {
+                4
+            } else {
+                SPARE_KEPT
+            }
+        }
         _ => SPARE,
     }
 }
@@ -98,7 +104,17 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_RIPE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| {
+                let eight_gb = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .is_some_and(|[b, ..]| b >= BLOCK && b <= (8_500u64 << 20));
+                if eight_gb { 3 } else { 12 }
+            })
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how

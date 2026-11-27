@@ -102,7 +102,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_TEXTURE_MIP_DROP", label: "TEXTURE MIP DROP (8GB)", values: &[("", "AUTO (8GB=1)"), ("0", "0 OFF"), ("1", "1 (8GB CARDS)"), ("2", "2 (LOW VRAM)")], live: false },
+    Item { var: "VICTORY_TEXTURE_MIP_DROP", label: "TEXTURE MIP DROP", values: &[("", "0 OFF (NATIVE)"), ("0", "0 OFF"), ("1", "1"), ("2", "2")], live: false },
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 5] =

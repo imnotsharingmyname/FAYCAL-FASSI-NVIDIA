@@ -8920,8 +8920,9 @@ impl Batch {
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
-        // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        // not one per copy; skipped when `ask_once` already holds the
+        // submission's asking.
+        let ahead = self.refreshes.len() > 1 && !crate::watch::ask_ahead_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self

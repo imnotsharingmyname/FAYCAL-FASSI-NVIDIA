@@ -1326,7 +1326,7 @@ pub(crate) fn held_only() -> bool {
 }
 
 /// Top levels left out of host copies of placed textures
-/// (`VICTORY_TEXTURE_MIP_DROP=0..3`; unset: `1` on <= 8.5 GiB budget GPUs, else `0`).
+/// (`VICTORY_TEXTURE_MIP_DROP=0..3`; default `0` to preserve full native Xbox visual quality).
 #[cfg(windows)]
 pub(crate) fn texture_mip_drop() -> u32 {
     static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -1335,18 +1335,11 @@ pub(crate) fn texture_mip_drop() -> u32 {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .and_then(|v| v.trim().parse::<u32>().ok());
-        let drop = explicit
-            .unwrap_or_else(|| {
-                let eight_gb_card = crate::host::host()
-                    .and_then(|h| h.video_memory())
-                    .is_some_and(|[budget, ..]| budget > 0 && budget <= (8_500u64 << 20));
-                u32::from(eight_gb_card)
-            })
-            .min(3);
+        let drop = explicit.unwrap_or(0).min(3);
         if drop > 0 {
             tracing::info!(
                 mip_drop = drop,
-                auto_8gb = explicit.is_none(),
+                auto_8gb = false,
                 min_size = mip_drop_min_size(),
                 levels_on_demand = crate::tiles::wanted(),
                 held_levels = held_only(),
@@ -1890,8 +1883,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            let wddm_safe = u128::from(used) * 100 < u128::from(budget) * 92;
+            wddm_safe
+                && used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                    < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1932,7 +1927,15 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or_else(
+                || {
+                    let eight_gb = crate::host::host()
+                        .and_then(|h| h.video_memory())
+                        .is_some_and(|[b, ..]| b > 0 && b <= (8_500u64 << 20));
+                    if eight_gb { 1536 << 20 } else { 3072 << 20 }
+                },
+                |mb| mb.min(8192) << 20,
+            )
     });
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
