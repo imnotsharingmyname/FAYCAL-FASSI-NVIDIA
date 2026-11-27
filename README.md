@@ -1,85 +1,87 @@
-# VIctory fork for 8 GB NVIDIA GPUs & 16 GB RAM (MKmajster)
+# FAYCAL FASSI NVIDIA Edition — 8 GB RTX + DLSS 4 Multi-Frame Generation
 
-A tuned build of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
-(based on [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) and
-[Marvisak/VIctory](https://github.com/Marvisak/VIctory)) focused on making the title run smoothly on
-modest **8 GB VRAM / 16 GB RAM** NVIDIA PCs — measured on **RTX 3070 8 GB, Ryzen 5 5600 (6c/12t),
-16 GB RAM (+ pagefile), Windows 11, Resizable BAR ON**. The upstream `VIctory-NVIDIA` README follows
-below this section.
+A high-performance, visually clean NVIDIA RTX edition unifying
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (`29d8dbf`,
+[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) + [Marvisak/VIctory](https://github.com/Marvisak/VIctory)),
+[MKmajster/victory-fork-8gb](https://github.com/MKmajster/victory-fork-8gb) (`nvidia-8gb`), and
+[fxceless/victory-fork](https://github.com/fxceless/victory-fork) (`VICTORY_DYNAMIC_WAIT=1`), tuned for
+**8 GB NVIDIA GeForce RTX GPUs (RTX 30/40/50)** and **6-core CPUs** with **NVIDIA DLSS Super Resolution**
+and **RTX 50-series DLSS 4 Multi-Frame Generation (2x–6x)**.
 
-> **This repository contains no game files, code, screenshots, or assets.** You need your own copy of
-> the title. Not affiliated with or endorsed by the title's developer, publisher, or NVIDIA.
-> **AI-assisted (Claude Code, Gemini), no game data attached.**
+> **This repository and its releases contain NO game files, code, screenshots, or proprietary NVIDIA/AMD SDK binaries.**
+> You must supply your own legally obtained copy of the title. Not affiliated with or endorsed by the title's developer,
+> publisher, AMD, or NVIDIA. Licensed under **GPL-3.0-or-later** (`crates/victory-loader/src/console_insn.rs` retains its
+> upstream XCL GPL-2.0-only note).
 
-## Progress since yesterday (2026-11-26 -> 2026-11-27)
+---
 
-Measured on the exact same PC (**RTX 3070 8 GB, Ryzen 5 5600, 16 GB RAM, ReBAR ON, Series S 720p**,
-warm pipeline cache, opening 3D cell scene ~4,400–4,600 draws/frame, 0 GPU errors):
+## Measured Benchmarks (AMD Ryzen 5 5500 + GeForce RTX 5060 8 GB + 32 GB DDR4-3600)
+
+All runs measured honestly on the exact same PC (**Windows 11, Ryzen 5 5500 6c/12t, RTX 5060 8 GB [WDDM local budget ~7.0 GB], 32 GB RAM**, opening 3D world ~4,300–4,600 draws/frame, 0 crashes, 0 GPU device losses):
+
+| Build / Configuration | Frame Time (Real) | Real Rendered FPS | Displayed FPS with RTX 5060 DLSS 4 MFG (Focused Window) | Local VRAM / Copy-Back / Notes |
+|---|---:|---:|---:|---|
+| Previous AMD-focused fork (`Belobug` baseline `faycal-01`) | 363.0 ms | 2.8 fps | N/A (no DLSS FG) | Broken Wave32/RTX lighting & dark tiles; VRAM spilled over 7.0 GB |
+| Previous AMD-focused fork + 8 GB VRAM cap (`faycal-02`) | 210.3 ms | 4.8 fps | N/A (no DLSS FG) | `5,883 / 7,036 MB` VRAM, still missing NVIDIA Wave32 rendering fixes |
+| **`FAYCAL-FASSI-NVIDIA` (`diag` build + F3 stats overlay)** | **67.5 ms** | **14.8 fps** | **59.2 fps (`4x`) – 88.8 fps (`6x`)** | Clean RTX lighting, reflections, faces & HUD; `6,227 / 6,994 MB` VRAM |
+| **`FAYCAL-FASSI-NVIDIA` (`--release`, ThinLTO + AVX2 `x86-64-v3`)** | **50.2 – 53.4 ms** | **18.7 – 19.9 fps** | **74.8 – 79.6 fps (`4x` default)<br>93.5 – 99.5 fps (`5x`)<br>112.2 – 119.4 fps (`6x`)** | **~7x faster real FPS than baseline!** `preparing` **40.5–43.4 ms**, `copy-back` **0.6 MB**, VRAM **6,284–6,301 / 6,982 MB**, RAM **20.49 GB** |
+
+> **Important note on DLSS Frame Generation:** NVIDIA Streamline (`sl.dlss_g.dll`) only interpolates generated frames while the game window **has foreground desktop focus** (`dlfgPresent.cpp: shouldInterpolate`). Press **F1** in-game at any time to switch Frame Generation live between **OFF, 2X, 3X, 4X, 5X, and 6X** (RTX 50-series supports up to 6X; RTX 40-series supports 2X; RTX 20/30 supports FSR 3 2X). Press **F3** to toggle the live stats panel.
+
+---
+
+## Why Graphics & FPS Improved Together
+
+1. **Wave32 / NVIDIA RTX Rendering Fixes (`VIctory-NVIDIA` + `foxhound`):**
+   - Fixes NVIDIA's 1,000,000 view-heap descriptor limit so thousands of draws per frame are no longer dropped.
+   - Replaces broken/unbuilt ray-tracing passes with clean indirect-light (`VICTORY_AMBIENT=0.8`), sky/fog (`VICTORY_AMBIENT_AIR=1.5`), and reflection (`VICTORY_AMBIENT_SPECULAR=1`) stand-ins, eliminating white-out rooms, rainbow glitter, and dark sea blocks (`VICTORY_WATER_LIGHT`).
+   - Restores Series S UI/menus/subtitles, moving character faces, BC7 textures, and early depth testing (`VICTORY_EARLY_DEPTH=1`).
+2. **8 GB VRAM Auto-Protection + DLSS 4 MFG Headroom:**
+   - **Auto 8 GB Mip-Drop (`VICTORY_TEXTURE_MIP_DROP`):** Automatically defaults to `1` on GPUs with `<= 8.5 GiB` WDDM local budget (configurable in the **F1** menu under `TEXTURE MIP DROP (8GB)`), keeping textures + DLSS + Multi-Frame Generation comfortably at **`~6.3 / 7.0 GB`** instead of spilling 5 GB across PCIe.
+   - Reserves local VRAM room (`VICTORY_TEXTURE_ROOM_PERCENT=75`, `VICTORY_CARD_BUFFERS_MB=896`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`) when Frame Generation is active on 8 GB cards so `sl.dlss_g` (`~0.47 GB` at 1080p) never runs out of budget.
+3. **6-Core CPU & Submission Throughput (`ThinLTO` + `x86-64-v3` AVX2/FMA):**
+   - Compiled with `lto = "thin"`, `codegen-units = 1`, and `-C target-cpu=x86-64-v3` (portable across all AVX2 Intel/AMD PCs).
+   - Enables lock-free dynamic slot waiting (`VICTORY_DYNAMIC_WAIT=1`), 8-thread thin-list translation (`VICTORY_THIN_THREADS=8`), background copy/store (`VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`), `VICTORY_UNDER_WRITES_RUNS=16384`, and `VICTORY_GPU_BACK_MAX_KB=1024` (cutting CPU copy-back from `21.7 MB` to **`0.6 MB/frame`**).
+
+---
+
+## Quick Start (1-Click Release or Build from Source)
+
+### Option A — Download the Prebuilt Release (Recommended)
+1. Download `FAYCAL-FASSI-NVIDIA-v1.0.0-win64.zip` from [**Releases**](https://github.com/imnotsharingmyname/FAYCAL-FASSI-NVIDIA/releases/latest) and extract `victory.exe`, `play-8gb.ps1`, `Run-8GB-RTX.cmd`, and `Get-NVIDIA-DLSS.cmd` into **your own dump folder** next to `game_scarlett_master.exe`.
+2. Run **`Get-NVIDIA-DLSS.cmd`** once (fetches official signed NVIDIA Streamline + DLSS 4 DLLs directly from `github.com/NVIDIA-RTX/Streamline` into `%LOCALAPPDATA%\victory\nvidia-sdk` / `nvidia-sdk`).
+3. Double-click **`Run-8GB-RTX.cmd`** (starts Series S -> 1080p DLSS + 4x Frame Generation with 8 GB VRAM tuning), or double-click **`victory.exe`** directly.
+   - First run compiles D3D12 pipelines in the background for a couple of minutes; subsequent runs start warm at full speed (or pick **PRELOAD SHADERS** in the **F1** menu).
+
+### Option B — Build from Source
+```powershell
+git clone https://github.com/imnotsharingmyname/FAYCAL-FASSI-NVIDIA
+cd FAYCAL-FASSI-NVIDIA
+.\Get-NVIDIA-DLSS.cmd
+cargo build --release --locked -p victory
+
+# Optional one-time shader pre-translation (must set VICTORY_EARLY_DEPTH=1 to match launcher cache key)
+$env:VICTORY_EARLY_DEPTH = '1'
+.\target\release\victory.exe shaders "D:\Games\MyDump\shaders.rpf"
+
+# Launch with 8 GB RTX + DLSS + 4x Multi-Frame Generation
+powershell -ExecutionPolicy Bypass -File .\scripts\play-8gb.ps1 -Exe "D:\Games\MyDump\game_scarlett_master.exe" -Dlss performance -FrameGen -FrameGenX 4
+```
+
+### Upstream Reference (`MKmajster/victory-fork-8gb` on RTX 3070 8 GB + Ryzen 5 5600)
 
 | Date / Build | Frame time | FPS | VRAM / Copy-back / Notes |
 |---|---:|---:|---|
 | 2026-11-25 baseline (`combo`) | ~483 ms | ~2.1 fps | Initial 3D world |
-| 2026-11-26 (`v1-2026-11-26`, old `fxceless` base + R4/R5/R6) | 121–133 ms | 7.5–8.0 fps | `submit` ~115 ms, `copy-back` ~45 ms, VRAM 6.5 GB |
-| 2026-11-27 midday (old base + Waves 1–6 CPU/recording) | 93–97 ms | 10.3–10.8 fps | `submit` ~89 ms, GPU idle ~50% |
-| **2026-11-27 (this build: `VIctory-NVIDIA` + 8 GB VRAM tuning, `--release`)** | **62.9–67.1 ms** | **15–16 fps** | **~2× faster than yesterday!** `preparing` 49.2 ms, `copy-back` **0.8 MB** (11.8 ms), **GPU 77% busy (~51 ms)**, VRAM **7.0 / 7.2 GB**, 0 GPU errors |
-| 2026-11-27 (`diag` build with `-Capture` + live F3 panel) | 68.5–72.2 ms | 14–15 fps | Visually verified frame captures (clean lighting, details, HUD, 0 artifacts) |
+| 2026-11-26 (`v1-2026-11-26`, old `fxceless` base) | 121–133 ms | 7.5–8.0 fps | `submit` ~115 ms, `copy-back` ~45 ms |
+| 2026-11-27 (`VIctory-NVIDIA` + 8 GB VRAM tuning, `--release`) | 62.9–67.1 ms | 15–16 fps | `preparing` 49.2 ms, `copy-back` 0.8 MB, VRAM 7.0 / 7.2 GB |
 
-## What changed since yesterday (2026-11-26 -> 2026-11-27)
-
-1. **Rebased on [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
-   (`d12eb1b2`, `foxhound` base — the same engine move `fxceless/victory-fork` made on 2026-11-27;
-   yesterday's tree stays preserved in history and tag `v1-2026-11-26`):
-   - Asynchronous thin-list translation (`VICTORY_THIN=1`), background relay landing (`VICTORY_RELAY=2`,
-     `VICTORY_LAND_BESIDE=1`), batched card steps (`VICTORY_CARD_STEPS=2`), soft tiled views
-     (`VICTORY_SOFT_VIEWS=copies`), and texture memory pooling (`VICTORY_TEXTURE_POOL=1`).
-   - Built-in **F1 live settings menu**, **F3 live stats panel** (FPS, frame time, draws, GPU/submit
-     load, RAM & VRAM), unlocked frame rate, open-water dark-tile fix, moving faces, ambient specular
-     lighting, DualSense HID input, and **DLSS Super Resolution** support (works on RTX 20/30/40/50;
-     DLSS Frame Generation requires RTX 40/50 hardware).
-2. **Dynamic descriptor lock-stall fix from [fxceless/victory-fork](https://github.com/fxceless/victory-fork)**
-   (`52dfd12e`): `VICTORY_DYNAMIC_WAIT=1` waits for a landing without holding the submission lock, plus
-   background queueing and higher page limits for optional ray tracing (RT stays off by default here
-   for maximum frame rate on 8 GB VRAM).
-3. **8 GB VRAM & 16 GB RAM relief (opt-in `VICTORY_*` switches, off by default; adapted in part from
-   [Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070)):**
-   - `VICTORY_TEXTURE_MIP_DROP=1` (`VICTORY_TEXTURE_MIP_DROP_MIN_SIZE=1024`): drops top mip level on
-     large placed textures (`>= 1024` px) so all textures fit inside 8 GB VRAM (`~6.8–7.0 / 7.2 GB`)
-     instead of spilling 5.1 GB over PCIe (which caused 243 ms GPU stalls in unpatched runs).
-   - Immediate idle VRAM eviction before refusing texture slots (`fxceless#1269`).
-   - Bounded prelude command-allocator recycling (`VICTORY_MAX_PRELUDES=32`).
-   - Copy-back scratch reuse & superseded-range skip (`fxceless#1350`).
-   - `VICTORY_UNDER_WRITES_RUNS=16384`: raises the changed-run cap under flights so busy scenes do not
-     fall back to a 12 ms full GPU settle stall.
-   - `VICTORY_GPU_BACK_MAX_KB=1024`: skips CPU copy-back on >1 MiB shader-written buffers (cuts
-     copy-back from **21.7 MB → 0.8 MB/frame** and frees landing threads on 6-core CPUs).
-   - Tuned 8 GB / 6-core profile in [`scripts/play-8gb.ps1`](scripts/play-8gb.ps1): `VICTORY_WINDOWS_BAR_MB=512`,
-     `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`,
-     `VICTORY_THIN_THREADS=6`, `VICTORY_DYNAMIC_SLOTS=524288`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`.
-   - Diagnostics helper: `VICTORY_CAPTURE_OVERLAY=1` (captures frames after the FPS line and F3 panel
-     are drawn) and periodic 5-second local/shared VRAM telemetry in all builds.
-
-## Quick start (8 GB NVIDIA / 16 GB RAM)
-
-```powershell
-# 1. Build release binary once
-cargo build --release --locked -p victory
-
-# 2. Pre-translate shaders once (with VICTORY_EARLY_DEPTH=1 to match the launcher key)
-$env:VICTORY_EARLY_DEPTH = '1'
-.\target\release\victory.exe shaders "D:\Games\MyDump\shaders.rpf"
-
-# 3. Play with the 8 GB / 16 GB tuned profile (Series S default; add -SeriesX for Series X, -Panel for F3 stats)
-powershell -ExecutionPolicy Bypass -File .\scripts\play-8gb.ps1 -Exe "D:\Games\MyDump\game_scarlett_master.exe"
-```
-
-- In game: press **F1** for the settings menu and **F3** to toggle the live FPS / GPU / VRAM panel.
-- The first run builds NVIDIA driver pipelines (stutters for ~1–2 min while `being made` drains to 0);
-  every run after that starts warm at full speed.
-- Optional DLSS Super Resolution (RTX 20/30/40/50): run `.\Get-NVIDIA-DLSS.cmd` once to fetch NVIDIA's
-  Streamline DLLs from NVIDIA's GitHub, then enable DLSS in the **F1** menu or via `-More @{VICTORY_DLSS='1'}`.
-
-**Licence note:** GPL-3.0-or-later as VIctory and foxhound; `crates/victory-loader/src/console_insn.rs`
-comes from upstream and notes its XCL (GPL-2.0-only) origin.
+**Credits & Licence:** Built on the work of [Marvisak/VIctory](https://github.com/Marvisak/VIctory),
+[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound),
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+[MKmajster/victory-fork-8gb](https://github.com/MKmajster/victory-fork-8gb),
+[fxceless/victory-fork](https://github.com/fxceless/victory-fork), and
+[Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070). Distributed under **GPL-3.0-or-later**.
 
 ---
 

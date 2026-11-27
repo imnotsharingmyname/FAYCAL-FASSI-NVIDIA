@@ -13,6 +13,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Exe,
+    [string]$VictoryExe = '',
     [switch]$SeriesX,
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
@@ -24,7 +25,7 @@ param(
     [ValidateRange(0, 3)][int]$MipDrop = 1,
     [int]$BarMB = 512,
     [int]$CardBuffersMB = 0,
-    [int]$ThinThreads = 6,
+    [int]$ThinThreads = 8,
     [switch]$Panel,
     [switch]$Preload,
     [ValidateSet('release', 'diag')][string]$Build = 'release',
@@ -193,9 +194,18 @@ $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($SeriesX) { ' -SeriesX' })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")'$(if ($VictoryExe) { " -VictoryExe '$($VictoryExe -replace "'", "''")'" }) -Build $Build$(if ($SeriesX) { ' -SeriesX' })$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
 
-$victory = Join-Path $repo "target\$Build\victory.exe"
+$exeDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Exe))
+$victory = if ($VictoryExe) {
+    $VictoryExe
+} elseif ($Build -eq 'release' -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'victory.exe'))) {
+    Join-Path $PSScriptRoot 'victory.exe'
+} elseif (-not (Test-Path -LiteralPath (Join-Path $repo "target\$Build\victory.exe")) -and $Build -eq 'release' -and (Test-Path -LiteralPath (Join-Path $exeDir 'victory.exe'))) {
+    Join-Path $exeDir 'victory.exe'
+} else {
+    Join-Path $repo "target\$Build\victory.exe"
+}
 if (-not (Test-Path -LiteralPath $victory)) {
     Write-Host "Building $victory ..."
     Push-Location $repo
@@ -211,6 +221,7 @@ if (-not (Test-Path -LiteralPath $victory)) {
     if (-not (Test-Path -LiteralPath $victory)) { throw "Build failed: $victory not found." }
 }
 if (-not (Test-Path -LiteralPath $Exe)) { throw "Title executable not found: $Exe" }
+$workDir = if (Test-Path -LiteralPath (Join-Path $exeDir 'victory.toml')) { $exeDir } else { $repo }
 
 $keep = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_LOG'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $keep } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
@@ -224,7 +235,7 @@ $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preloadWanted switches: " + (($settings.GetEnumerator() | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 
-Push-Location $repo
+Push-Location $workDir
 try {
     if ($preloadWanted) {
         Write-Host 'Preloading shaders before starting the game ...'
