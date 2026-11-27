@@ -1,3 +1,88 @@
+# VIctory fork for 8 GB NVIDIA GPUs & 16 GB RAM (MKmajster)
+
+A tuned build of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(based on [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) and
+[Marvisak/VIctory](https://github.com/Marvisak/VIctory)) focused on making the title run smoothly on
+modest **8 GB VRAM / 16 GB RAM** NVIDIA PCs — measured on **RTX 3070 8 GB, Ryzen 5 5600 (6c/12t),
+16 GB RAM (+ pagefile), Windows 11, Resizable BAR ON**. The upstream `VIctory-NVIDIA` README follows
+below this section.
+
+> **This repository contains no game files, code, screenshots, or assets.** You need your own copy of
+> the title. Not affiliated with or endorsed by the title's developer, publisher, or NVIDIA.
+> **AI-assisted (Claude Code, Gemini), no game data attached.**
+
+## Progress since yesterday (2026-11-26 -> 2026-11-27)
+
+Measured on the exact same PC (**RTX 3070 8 GB, Ryzen 5 5600, 16 GB RAM, ReBAR ON, Series S 720p**,
+warm pipeline cache, opening 3D cell scene ~4,400–4,600 draws/frame, 0 GPU errors):
+
+| Date / Build | Frame time | FPS | VRAM / Copy-back / Notes |
+|---|---:|---:|---|
+| 2026-11-25 baseline (`combo`) | ~483 ms | ~2.1 fps | Initial 3D world |
+| 2026-11-26 (`v1-2026-11-26`, old `fxceless` base + R4/R5/R6) | 121–133 ms | 7.5–8.0 fps | `submit` ~115 ms, `copy-back` ~45 ms, VRAM 6.5 GB |
+| 2026-11-27 midday (old base + Waves 1–6 CPU/recording) | 93–97 ms | 10.3–10.8 fps | `submit` ~89 ms, GPU idle ~50% |
+| **2026-11-27 (this build: `VIctory-NVIDIA` + 8 GB VRAM tuning, `--release`)** | **62.9–67.1 ms** | **15–16 fps** | **~2× faster than yesterday!** `preparing` 49.2 ms, `copy-back` **0.8 MB** (11.8 ms), **GPU 77% busy (~51 ms)**, VRAM **7.0 / 7.2 GB**, 0 GPU errors |
+| 2026-11-27 (`diag` build with `-Capture` + live F3 panel) | 68.5–72.2 ms | 14–15 fps | Visually verified frame captures (clean lighting, details, HUD, 0 artifacts) |
+
+## What changed since yesterday (2026-11-26 -> 2026-11-27)
+
+1. **Rebased on [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
+   (`d12eb1b2`, `foxhound` base — the same engine move `fxceless/victory-fork` made on 2026-11-27;
+   yesterday's tree stays preserved in history and tag `v1-2026-11-26`):
+   - Asynchronous thin-list translation (`VICTORY_THIN=1`), background relay landing (`VICTORY_RELAY=2`,
+     `VICTORY_LAND_BESIDE=1`), batched card steps (`VICTORY_CARD_STEPS=2`), soft tiled views
+     (`VICTORY_SOFT_VIEWS=copies`), and texture memory pooling (`VICTORY_TEXTURE_POOL=1`).
+   - Built-in **F1 live settings menu**, **F3 live stats panel** (FPS, frame time, draws, GPU/submit
+     load, RAM & VRAM), unlocked frame rate, open-water dark-tile fix, moving faces, ambient specular
+     lighting, DualSense HID input, and **DLSS Super Resolution** support (works on RTX 20/30/40/50;
+     DLSS Frame Generation requires RTX 40/50 hardware).
+2. **Dynamic descriptor lock-stall fix from [fxceless/victory-fork](https://github.com/fxceless/victory-fork)**
+   (`52dfd12e`): `VICTORY_DYNAMIC_WAIT=1` waits for a landing without holding the submission lock, plus
+   background queueing and higher page limits for optional ray tracing (RT stays off by default here
+   for maximum frame rate on 8 GB VRAM).
+3. **8 GB VRAM & 16 GB RAM relief (opt-in `VICTORY_*` switches, off by default; adapted in part from
+   [Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070)):**
+   - `VICTORY_TEXTURE_MIP_DROP=1` (`VICTORY_TEXTURE_MIP_DROP_MIN_SIZE=1024`): drops top mip level on
+     large placed textures (`>= 1024` px) so all textures fit inside 8 GB VRAM (`~6.8–7.0 / 7.2 GB`)
+     instead of spilling 5.1 GB over PCIe (which caused 243 ms GPU stalls in unpatched runs).
+   - Immediate idle VRAM eviction before refusing texture slots (`fxceless#1269`).
+   - Bounded prelude command-allocator recycling (`VICTORY_MAX_PRELUDES=32`).
+   - Copy-back scratch reuse & superseded-range skip (`fxceless#1350`).
+   - `VICTORY_UNDER_WRITES_RUNS=16384`: raises the changed-run cap under flights so busy scenes do not
+     fall back to a 12 ms full GPU settle stall.
+   - `VICTORY_GPU_BACK_MAX_KB=1024`: skips CPU copy-back on >1 MiB shader-written buffers (cuts
+     copy-back from **21.7 MB → 0.8 MB/frame** and frees landing threads on 6-core CPUs).
+   - Tuned 8 GB / 6-core profile in [`scripts/play-8gb.ps1`](scripts/play-8gb.ps1): `VICTORY_WINDOWS_BAR_MB=512`,
+     `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`,
+     `VICTORY_THIN_THREADS=6`, `VICTORY_DYNAMIC_SLOTS=524288`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`.
+   - Diagnostics helper: `VICTORY_CAPTURE_OVERLAY=1` (captures frames after the FPS line and F3 panel
+     are drawn) and periodic 5-second local/shared VRAM telemetry in all builds.
+
+## Quick start (8 GB NVIDIA / 16 GB RAM)
+
+```powershell
+# 1. Build release binary once
+cargo build --release --locked -p victory
+
+# 2. Pre-translate shaders once (with VICTORY_EARLY_DEPTH=1 to match the launcher key)
+$env:VICTORY_EARLY_DEPTH = '1'
+.\target\release\victory.exe shaders "D:\Games\MyDump\shaders.rpf"
+
+# 3. Play with the 8 GB / 16 GB tuned profile (Series S default; add -SeriesX for Series X, -Panel for F3 stats)
+powershell -ExecutionPolicy Bypass -File .\scripts\play-8gb.ps1 -Exe "D:\Games\MyDump\game_scarlett_master.exe"
+```
+
+- In game: press **F1** for the settings menu and **F3** to toggle the live FPS / GPU / VRAM panel.
+- The first run builds NVIDIA driver pipelines (stutters for ~1–2 min while `being made` drains to 0);
+  every run after that starts warm at full speed.
+- Optional DLSS Super Resolution (RTX 20/30/40/50): run `.\Get-NVIDIA-DLSS.cmd` once to fetch NVIDIA's
+  Streamline DLLs from NVIDIA's GitHub, then enable DLSS in the **F1** menu or via `-More @{VICTORY_DLSS='1'}`.
+
+**Licence note:** GPL-3.0-or-later as VIctory and foxhound; `crates/victory-loader/src/console_insn.rs`
+comes from upstream and notes its XCL (GPL-2.0-only) origin.
+
+---
+
 # VIctory on NVIDIA
 
 ## Quick start: how to run it
