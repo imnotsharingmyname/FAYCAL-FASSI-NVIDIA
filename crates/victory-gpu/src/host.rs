@@ -3222,6 +3222,34 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     stale_of(spans)
 }
 
+/// Maximum changed runs copied under flights before falling back to a settle
+/// (`VICTORY_UNDER_WRITES_RUNS`, clamped to `1..=65536`; unset uses the
+/// default `4096` with card steps or `512` without).
+fn under_writes_runs_cap(asked: Option<usize>, card_steps_on: bool) -> usize {
+    asked
+        .map(|n| n.clamp(1, 1 << 16))
+        .unwrap_or(if card_steps_on { 4096 } else { 512 })
+}
+
+/// Optional upper bound in bytes on shader-written buffer ranges declared for
+/// copy-back into title memory (`VICTORY_GPU_BACK_MAX_KB`; unset: no cap).
+fn gpu_back_max_bytes() -> Option<usize> {
+    static MAX: OnceLock<Option<usize>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let kb = std::env::var("VICTORY_GPU_BACK_MAX_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())?;
+        tracing::info!(
+            "shader writes of ranges over {kb} KiB are not copied back into title memory (VICTORY_GPU_BACK_MAX_KB)"
+        );
+        Some(kb.saturating_mul(1024))
+    })
+}
+
+fn gpu_back_skips(len: usize, max_bytes: Option<usize>) -> bool {
+    max_bytes.is_some_and(|most| len > most || most == 0)
+}
+
 /// Of `spans` (a copy shaders may be writing, and the span of what a
 /// submission refreshes of it), those [`stale_under_flights`] answers.
 fn stale_of(
@@ -3234,12 +3262,40 @@ fn stale_of(
         // copy of its own there. With [`card_steps`] the pages of the
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
-        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
+        static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+        let asked = *ASKED.get_or_init(|| {
+            std::env::var("VICTORY_UNDER_WRITES_RUNS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        });
+        let mut runs_left = under_writes_runs_cap(asked, card_steps::stage() > 0);
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
     spans
+}
+
+#[cfg(test)]
+mod under_writes_and_back_tests {
+    use super::{gpu_back_skips, under_writes_runs_cap};
+
+    #[test]
+    fn under_writes_cap_defaults_and_clamps() {
+        assert_eq!(under_writes_runs_cap(None, false), 512);
+        assert_eq!(under_writes_runs_cap(None, true), 4096);
+        assert_eq!(under_writes_runs_cap(Some(0), true), 1);
+        assert_eq!(under_writes_runs_cap(Some(16384), true), 16384);
+        assert_eq!(under_writes_runs_cap(Some(1_000_000), true), 65536);
+    }
+
+    #[test]
+    fn gpu_back_max_bytes_filters_large_ranges_only() {
+        assert!(!gpu_back_skips(10 << 20, None));
+        assert!(gpu_back_skips(64, Some(0)));
+        assert!(!gpu_back_skips(1 << 20, Some(1 << 20)));
+        assert!(gpu_back_skips((1 << 20) + 1, Some(1 << 20)));
+    }
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
@@ -7420,6 +7476,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if gpu_back_skips(len, gpu_back_max_bytes()) {
+            return;
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
