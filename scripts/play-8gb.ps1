@@ -229,33 +229,30 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs ('faycal-nvidia-8gb-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-$writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
-$writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build preload=$preloadWanted switches: " + (($settings.GetEnumerator() | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$log = Join-Path $logs ('faycal-nvidia-8gb-{0:yyyyMMdd-HHmmss}-{1}.log' -f (Get-Date), $PID)
+$header = "# console=$console build=$Build preload=$preloadWanted switches: " + (($settings.GetEnumerator() | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
+[IO.File]::WriteAllText($log, "$header`r`n", [Text.UTF8Encoding]::new($false))
 Write-Host "Log: $log"
 
+# Native executables write tracing INFO lines to stderr; in Windows PowerShell 5.1
+# `$ErrorActionPreference = 'Stop'` turns stderr with `2>&1` into a terminating
+# NativeCommandError. Use VICTORY_LOG_FILE natively and 'Continue' for child processes.
+$ErrorActionPreference = 'Continue'
 Push-Location $workDir
 try {
     if ($preloadWanted) {
+        Remove-Item Env:VICTORY_LOG_FILE -ErrorAction SilentlyContinue
         Write-Host 'Preloading shaders before starting the game ...'
         $began = Get-Date
-        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) 2>&1 | ForEach-Object {
-            $line = "$_"
-            $writer.WriteLine("# preload: $line")
-            $line
-        }
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe))
         $mins = ((Get-Date) - $began).TotalMinutes
         $msg = "Preload finished in $([math]::Round($mins, 1)) min. Starting the game."
-        $writer.WriteLine("# $msg")
+        [IO.File]::AppendAllText($log, "# $msg`r`n", [Text.UTF8Encoding]::new($false))
         Write-Host $msg
     }
-    & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object {
-        $line = "$_"
-        $writer.WriteLine($line)
-        $line
-    }
+    $env:VICTORY_LOG_FILE = $log
+    & $victory run $Exe --console $console --execute
+    exit $LASTEXITCODE
 } finally {
     Pop-Location
-    $writer.Dispose()
 }
