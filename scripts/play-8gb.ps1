@@ -16,13 +16,13 @@ param(
     [string]$VictoryExe = '',
     [switch]$SeriesX,
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'off',
     [switch]$FrameGen,
     [ValidateRange(2, 6)][int]$FrameGenX = 4,
     [switch]$NoFrameGenReady,
     [ValidateSet('auto', 'dlss', 'fsr')][string]$FgType = 'auto',
     [ValidateRange(1, 1000)][int]$Fps = 1000,
-    [ValidateRange(0, 3)][int]$MipDrop = 1,
+    [ValidateRange(0, 3)][int]$MipDrop = 0,
     [int]$BarMB = 512,
     [int]$CardBuffersMB = 0,
     [int]$ThinThreads = 8,
@@ -100,7 +100,7 @@ $settings = [ordered]@{
     VICTORY_LEVELS_ON_DEMAND         = '0'
     VICTORY_PRELUDE_UPLOADS          = '1'
     VICTORY_SHOW_NEW_LATER           = '1'
-    VICTORY_POOL_SMALL               = '0'
+    VICTORY_POOL_SMALL               = '1'
     VICTORY_TABLED_REREAD            = '1'
     VICTORY_QUEUE_HOST_TEXTURES      = '0'
     VICTORY_HEAP_SYNC_FIRST          = '1'
@@ -112,7 +112,6 @@ $settings = [ordered]@{
     VICTORY_AMBIENT_AIR              = '1.5'
     VICTORY_AMBIENT_SPECULAR         = '1'
     VICTORY_EARLY_DEPTH              = '1'
-    VICTORY_LEAVE_OUT                = '02384a60fda6f2d0,731a39171b568298'
     VICTORY_PIPELINE_BOOK            = '1'
     VICTORY_DYNAMIC_WAIT             = '1'
     VICTORY_DYNAMIC_SLOTS            = '524288'
@@ -161,7 +160,7 @@ if ($Dlss -ne 'off') {
     }
 }
 
-if ($FgType -ne 'dlss' -and ($FrameGen -or -not $NoFrameGenReady)) {
+if ($FgType -ne 'dlss' -and $FrameGen) {
     $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
     $settings.VICTORY_FSR_FRAMEGEN = '1'
     $settings.VICTORY_FIDELITYFX_DIR = $fx

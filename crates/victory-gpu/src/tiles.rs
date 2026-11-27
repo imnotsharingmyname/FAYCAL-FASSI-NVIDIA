@@ -71,27 +71,20 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
-/// Whether textures are made this way: `VICTORY_LEVELS_ON_DEMAND=1` (or on by
-/// default on <= 8.5 GiB budget GPUs unless `VICTORY_LEVELS_ON_DEMAND=0`), and
-/// a card that reads zeros from, and drops writes to, levels without memory
-/// (tiled resources tier 2).
+/// Whether textures are made this way: the switch
+/// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default so `VICTORY_HELD_LEVELS`
+/// keeps all textures trimmed to viewed levels), and a card that reads
+/// zeros from, and drops writes to, levels without memory (tiled resources
+/// tier 2).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+            return false;
+        }
         let Some(host) = host() else {
             return false;
         };
-        let explicit = std::env::var("VICTORY_LEVELS_ON_DEMAND").ok();
-        let ask = match explicit.as_deref().map(str::trim) {
-            Some("0") => false,
-            Some("1") => true,
-            _ => host
-                .video_memory()
-                .is_some_and(|[budget, ..]| budget > 0 && budget <= (8_500u64 << 20)),
-        };
-        if !ask {
-            return false;
-        }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: a plain query into a struct of its own size.
         let asked = unsafe {
@@ -106,9 +99,8 @@ pub(crate) fn wanted() -> bool {
         tracing::info!(
             tier,
             on,
-            auto_8gb = explicit.is_none(),
             floor_kb = floor() >> 10,
-            "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND)"
+            "host copies of title textures take the card's memory level by level (VICTORY_LEVELS_ON_DEMAND=1)"
         );
         on
     })
