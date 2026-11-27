@@ -1323,19 +1323,27 @@ pub(crate) fn held_only() -> bool {
 }
 
 /// Top levels left out of host copies of placed textures
-/// (`VICTORY_TEXTURE_MIP_DROP=0..3`, default `0`).
+/// (`VICTORY_TEXTURE_MIP_DROP=0..3`; unset: `1` on <= 8.5 GiB budget GPUs, else `0`).
 #[cfg(windows)]
 pub(crate) fn texture_mip_drop() -> u32 {
     static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *DROP.get_or_init(|| {
-        let drop = std::env::var("VICTORY_TEXTURE_MIP_DROP")
+        let explicit = std::env::var("VICTORY_TEXTURE_MIP_DROP")
             .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let drop = explicit
+            .unwrap_or_else(|| {
+                let eight_gb_card = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .is_some_and(|[budget, ..]| budget > 0 && budget <= (8_500u64 << 20));
+                u32::from(eight_gb_card)
+            })
             .min(3);
         if drop > 0 {
             tracing::info!(
                 mip_drop = drop,
+                auto_8gb = explicit.is_none(),
                 min_size = mip_drop_min_size(),
                 levels_on_demand = crate::tiles::wanted(),
                 held_levels = held_only(),

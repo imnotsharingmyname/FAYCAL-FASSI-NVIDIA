@@ -61,12 +61,20 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Descriptor heaps' records
+    // Descriptor heaps' records and lock-free dynamic slot waiting
     ("VICTORY_HEAP_SYNC_FIRST", "1"),
     ("VICTORY_SYNC_IN_PLACE", "1"),
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+    ("VICTORY_DYNAMIC_WAIT", "1"),
+    ("VICTORY_DYNAMIC_SLOTS", "524288"),
+    // Background copy/store and 8 GB / 6-core low-stall limits
+    ("VICTORY_COPY_BESIDE", "1"),
+    ("VICTORY_STORE_BESIDE", "1"),
+    ("VICTORY_UNDER_WRITES_RUNS", "16384"),
+    ("VICTORY_GPU_BACK_MAX_KB", "1024"),
+    ("VICTORY_MAX_PRELUDES", "32"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),

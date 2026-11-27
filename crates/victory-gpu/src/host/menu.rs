@@ -52,7 +52,7 @@ const ABOUT_PRELOAD: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "GITHUB.COM/IMNOTSHARINGMYNAME/FAYCAL-FASSI-NVIDIA";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -102,6 +102,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_TEXTURE_MIP_DROP", label: "TEXTURE MIP DROP (8GB)", values: &[("", "AUTO (8GB=1)"), ("0", "0 OFF"), ("1", "1 (8GB CARDS)"), ("2", "2 (LOW VRAM)")], live: false },
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 5] =
